@@ -1,0 +1,111 @@
+"""Synthetic workload generator. Produces the same tables a real-data importer must
+produce (see Workload), so real data can later replace it 1:1."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel
+
+DAY = 86400.0
+
+
+class SyntheticConfig(BaseModel):
+    days: int = 30
+    orders: int = 10_000
+    skus: int = 2000
+    open_hour: float = 6.0
+    close_hour: float = 20.0
+    cutoff_hour: float = 16.0          # carrier departure
+    order_before_cutoff_h: float = 3.0  # orders arriving later ship next day
+    return_rate: float = 0.06           # share of order lines returned
+    initial_cover_days: float = 12.0
+    max_hu_volume: float = 1500.0       # litres, largest handling unit (pallet)
+
+
+@dataclass
+class Workload:
+    """skus: sku, unit_volume, abc | initial_stock: sku, qty |
+    deliveries: delivery_id, ts, sku, qty (one row = one handling unit) |
+    orders: order_id, ts, due_ts, sku, qty (one row = one line) |
+    returns: return_id, ts, sku, qty"""
+    skus: pd.DataFrame
+    initial_stock: pd.DataFrame
+    deliveries: pd.DataFrame
+    orders: pd.DataFrame
+    returns: pd.DataFrame
+    horizon: float
+
+
+def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
+    rng = np.random.default_rng(seed)
+    n = cfg.skus
+    uv = np.clip(rng.lognormal(np.log(6.0), 1.0, n), 0.3, 300.0).round(2)
+    pop = 1.0 / np.arange(1, n + 1) ** 0.8
+    rng.shuffle(pop)
+    pop /= pop.sum()
+    sku_ids = np.array([f"SKU{i:05d}" for i in range(n)])
+
+    # order arrivals: weekday weights, daytime
+    day_w = np.array([1, 1, 1, 1, 1, 0.4, 0.0])
+    weights = np.array([day_w[d % 7] for d in range(cfg.days)])
+    weights /= weights.sum()
+    days = rng.choice(cfg.days, cfg.orders, p=weights)
+    hours = rng.uniform(cfg.open_hour, cfg.close_hour, cfg.orders)
+    ts = np.sort(days * DAY + hours * 3600)
+    cutoff = cfg.cutoff_hour * 3600
+    day_of = np.floor(ts / DAY)
+    tod = ts - day_of * DAY
+    due = np.where(tod <= cutoff - cfg.order_before_cutoff_h * 3600,
+                   day_of * DAY + cutoff, (day_of + 1) * DAY + cutoff)
+
+    rows = []
+    for i in range(cfg.orders):
+        k = int(min(8, 1 + rng.poisson(1.5)))
+        picks = rng.choice(n, k, replace=False, p=pop)
+        for s in picks:
+            q = int(1 + rng.poisson(1.2))
+            q = max(1, min(q, int(cfg.max_hu_volume // uv[s])))
+            rows.append((f"O{i:06d}", ts[i], due[i], sku_ids[s], q))
+    orders = pd.DataFrame(rows, columns=["order_id", "ts", "due_ts", "sku", "qty"])
+
+    demand = orders.groupby("sku").qty.sum().reindex(sku_ids).fillna(0)
+    per_day = demand / cfg.days
+    rank = demand.rank(ascending=False, method="first")
+    abc = np.where(rank <= 0.2 * n, "A", np.where(rank <= 0.5 * n, "B", "C"))
+    skus = pd.DataFrame({"sku": sku_ids, "unit_volume": uv, "abc": abc})
+
+    init = np.ceil(per_day * cfg.initial_cover_days).astype(int)
+    init[demand.values == 0] = 0
+    initial_stock = pd.DataFrame({"sku": sku_ids, "qty": init.values})
+    initial_stock = initial_stock[initial_stock.qty > 0].reset_index(drop=True)
+
+    # inbound: weekly replenishment per sku, chunked into handling units, weekdays 06-14
+    drows, did = [], 0
+    uvmap = dict(zip(sku_ids, uv))
+    for w in range(int(np.ceil(cfg.days / 7))):
+        wk = demand.copy()
+        lo, hi = w * 7, min(cfg.days, (w + 1) * 7)
+        wk = orders[(orders.ts >= lo * DAY) & (orders.ts < hi * DAY)].groupby("sku").qty.sum()
+        n_deliv = 6
+        arr = [(lo + rng.integers(0, 5)) * DAY + rng.uniform(6, 14) * 3600 for _ in range(n_deliv)]
+        arr = [t for t in arr if t < cfg.days * DAY]
+        for sku, q in wk.items():
+            q = int(np.ceil(q * 1.05))
+            max_q = max(1, int(cfg.max_hu_volume // uvmap[sku]))
+            d = int(rng.integers(0, len(arr)))
+            while q > 0:
+                c = min(q, max_q)
+                drows.append((f"D{w:02d}{d:02d}", arr[d] + 0.0, sku, c))
+                q -= c
+    deliveries = pd.DataFrame(drows, columns=["delivery_id", "ts", "sku", "qty"]).sort_values("ts")
+    deliveries = deliveries.reset_index(drop=True)
+
+    # returns: some lines come back 2-10 days later
+    ret = orders[rng.random(len(orders)) < cfg.return_rate].copy()
+    ret["ts"] = ret.ts + rng.uniform(2, 10, len(ret)) * DAY
+    ret = ret[ret.ts < cfg.days * DAY].sort_values("ts")
+    ret = ret[["ts", "sku", "qty"]].reset_index(drop=True)
+    ret.insert(0, "return_id", [f"R{i:05d}" for i in range(len(ret))])
+    return Workload(skus, initial_stock, deliveries, orders, ret, cfg.days * DAY)

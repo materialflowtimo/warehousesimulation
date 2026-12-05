@@ -1,0 +1,326 @@
+"""SimPy simulation engine: arrivals -> tasks -> dispatcher -> workers -> event log."""
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass, field
+
+import numpy as np
+import simpy
+
+from ..core.eventlog import EventLog
+from ..core.rng import RngStreams
+from ..data.synthetic import DAY, Workload
+from ..model.inventory import Inventory
+from ..model.layout import Layout
+from ..scenarios import Scenario
+from ..strategies import make
+
+INF = float("inf")
+
+
+@dataclass
+class Task:
+    id: int
+    kind: str                # pick | putaway | pack | return_check
+    node: int                # where the work starts (used by nearest-dispatching)
+    created: float
+    due: float = INF
+    payload: dict = field(default_factory=dict)
+
+
+@dataclass
+class Worker:
+    id: str
+    role: str
+    skills: list[str]
+    speed: float
+    node: int
+    shift: tuple[float, float] = (0.0, 24.0)
+    busy: bool = False
+
+    def on_shift(self, now: float) -> bool:
+        h = (now % DAY) / 3600
+        return self.shift[0] <= h < self.shift[1]
+
+
+class Warehouse:
+    def __init__(self, sc: Scenario, wl: Workload, layout: Layout | None = None):
+        self.sc, self.wl = sc, wl
+        self.layout = layout or Layout(sc.layout)
+        self.env = simpy.Environment()
+        self.log = EventLog()
+        self.rng = RngStreams(sc.seed)
+        self.abc = dict(zip(wl.skus.sku, wl.skus.abc))
+        self.uv = dict(zip(wl.skus.sku, wl.skus.unit_volume))
+        self.inv = Inventory(self.layout, self.uv)
+        self.times = sc.times
+        st = sc.strategies
+        self.putaway = make("putaway", st.putaway)
+        self.dispatching = make("dispatching", st.dispatching)
+        self.release = make("release", st.release)
+        self.routing = make("routing", st.routing)
+
+        self.docks = simpy.Resource(self.env, sc.docks)
+        self.forklifts_free = sc.forklifts
+        self.tasks: dict[str, list[Task]] = {k: [] for k in ("pick", "putaway", "pack", "return_check")}
+        self._ids = itertools.count(1)
+        self._wake = self.env.event()
+        self.staged: list[dict] = []
+        self.workers: list[Worker] = []
+        n_role: dict[str, int] = {}
+        for g in sc.workers:
+            for _ in range(g.count):
+                n_role[g.role] = n_role.get(g.role, 0) + 1
+                self.workers.append(Worker(f"{g.role}{n_role[g.role]}", g.role, g.skills, g.speed,
+                                           self.layout.index[g.start], tuple(g.shift)))
+        self.t_end = wl.horizon + sc.drain_days * DAY
+
+    # ------------------------------------------------------------------ helpers
+    def emit(self, event, entity_type="", entity_id=None, **kw):
+        self.log.emit(self.env.now, event, entity_type, entity_id, **kw)
+
+    def _dur(self, mean: float, stream="handling") -> float:
+        s = self.times.noise
+        return float(mean * self.rng.get(stream).lognormal(-s * s / 2, s))
+
+    def _wake_dispatcher(self):
+        if not self._wake.triggered:
+            self._wake.succeed()
+
+    def add_task(self, kind, node, due=INF, **payload) -> Task:
+        t = Task(next(self._ids), kind, node, self.env.now, due, payload)
+        self.tasks[kind].append(t)
+        self.emit("task_created", "task", t.id, node=self.layout.names[node],
+                  order_id=payload.get("order_id"), info=kind)
+        self._wake_dispatcher()
+        return t
+
+    def _move(self, w: Worker, dst: int, speed: float):
+        d = self.layout.dist(w.node, dst)
+        if d > 0:
+            dur = d / speed
+            self.emit("move", "worker", w.id, worker=w.id, node=self.layout.names[w.node],
+                      node_to=self.layout.names[dst], duration=dur, info=f"{d:.1f}m")
+            yield self.env.timeout(dur)
+            w.node = dst
+
+    # ------------------------------------------------------------------ setup
+    def seed_inventory(self):
+        rng = self.rng.get("init")
+        lay = self.layout
+        for sku, qty in zip(self.wl.initial_stock.sku, self.wl.initial_stock.qty):
+            remaining = int(qty)
+            while remaining > 0:
+                q = min(remaining, max(1, int(self.sc.workload.max_hu_volume // self.uv[sku])))
+                vol = q * self.uv[sku]
+                idx = np.flatnonzero(self.inv.free >= vol)
+                if idx.size == 0:
+                    self.inv.overflow[sku] += remaining
+                    break
+                slot = int(rng.choice(idx))
+                self.inv.claim_space(slot, vol)
+                self.inv.add(slot, sku, q)
+                self.log.emit(0.0, "stock_init", "slot", slot, node=lay.names[lay.slot_node[slot]],
+                              sku=sku, qty=q, slot=slot, volume=vol)
+                remaining -= q
+
+    def _arrival_events(self):
+        ev = []
+        for oid, g in self.wl.orders.groupby("order_id", sort=False):
+            ev.append((float(g.ts.iloc[0]), "order", dict(
+                id=oid, ts=float(g.ts.iloc[0]), due=float(g.due_ts.iloc[0]),
+                lines=list(zip(g.sku, g.qty.astype(int))))))
+        for did, g in self.wl.deliveries.groupby("delivery_id", sort=False):
+            ev.append((float(g.ts.iloc[0]), "delivery",
+                       dict(id=did, lines=list(zip(g.sku, g.qty.astype(int))))))
+        for r in self.wl.returns.itertuples():
+            ev.append((float(r.ts), "return", dict(id=r.return_id, sku=r.sku, qty=int(r.qty))))
+        ev.sort(key=lambda e: e[0])
+        return ev
+
+    # ------------------------------------------------------------------ processes
+    def _arrivals(self, events):
+        for ts, kind, p in events:
+            if ts > self.env.now:
+                yield self.env.timeout(ts - self.env.now)
+            getattr(self, f"_on_{kind}")(p)
+
+    def _on_order(self, o):
+        self.emit("order_arrived", "order", o["id"], order_id=o["id"], qty=len(o["lines"]),
+                  info=f"due={o['due']:.0f}")
+        self.release.on_arrival(self, o)
+
+    def release_order(self, o):
+        lay = self.layout
+        stops = []
+        for sku, qty in o["lines"]:
+            got = self.inv.allocate(sku, qty, lay.PACK)
+            short = qty - sum(q for _, q in got)
+            if short:
+                self.emit("line_short", "order", o["id"], order_id=o["id"], sku=sku, qty=short)
+            stops += [(slot, sku, q) for slot, q in got]
+        if not stops:
+            self.emit("order_cancelled", "order", o["id"], order_id=o["id"], info="no stock")
+            return
+        self.emit("order_released", "order", o["id"], order_id=o["id"])
+        self.add_task("pick", int(lay.slot_node[stops[0][0]]), due=o["due"],
+                      order_id=o["id"], stops=stops, n_lines=len(o["lines"]))
+
+    def _on_delivery(self, d):
+        self.emit("delivery_arrived", "delivery", d["id"], qty=len(d["lines"]))
+        self.env.process(self._receive(d))
+
+    def _receive(self, d):
+        t0 = self.env.now
+        with self.docks.request() as req:
+            yield req
+            self.emit("dock_assigned", "delivery", d["id"], duration=self.env.now - t0)
+            for sku, qty in d["lines"]:
+                yield self.env.timeout(self._dur(self.times.unload_hu))
+                vol = qty * self.uv[sku]
+                self.add_putaway(sku, qty, vol, self.layout.IN)
+
+    def add_putaway(self, sku, qty, vol, src):
+        self.add_task("putaway", src, sku=sku, qty=qty, volume=vol, src=src,
+                      needs_forklift=vol > self.sc.pallet_volume)
+
+    def _on_return(self, r):
+        self.emit("return_arrived", "return", r["id"], sku=r["sku"], qty=r["qty"])
+        self.add_task("return_check", self.layout.RET, sku=r["sku"], qty=r["qty"], return_id=r["id"])
+
+    def _shipper(self):
+        cutoff = self.sc.workload.cutoff_hour * 3600
+        day = 0
+        while day * DAY + cutoff <= self.t_end:
+            t = day * DAY + cutoff
+            if t > self.env.now:
+                yield self.env.timeout(t - self.env.now)
+            for o in self.staged:
+                self.emit("shipped", "order", o["order_id"], order_id=o["order_id"],
+                          info="on_time" if self.env.now <= o["due"] + 1e-6 else "late")
+            self.staged = []
+            day += 1
+
+    def _shift_clock(self):
+        """Wake the dispatcher at every shift boundary."""
+        edges = sorted({h for w in self.workers for h in w.shift})
+        day = 0
+        while day * DAY <= self.t_end:
+            for h in edges:
+                t = day * DAY + h * 3600
+                if t > self.env.now:
+                    yield self.env.timeout(t - self.env.now)
+                    self._wake_dispatcher()
+            day += 1
+
+    def _dispatcher(self):
+        while True:
+            yield self._wake
+            self._wake = self.env.event()
+            self._assign()
+
+    def _assign(self):
+        for w in self.workers:
+            if w.busy or not w.on_shift(self.env.now):
+                continue
+            elig = []
+            for k in w.skills:
+                for t in self.tasks[k]:
+                    if t.payload.get("needs_forklift") and self.forklifts_free <= 0:
+                        continue
+                    elig.append(t)
+            if not elig:
+                continue
+            t = self.dispatching.select(self, w, elig)
+            self.tasks[t.kind].remove(t)
+            if t.payload.get("needs_forklift"):
+                self.forklifts_free -= 1
+                t.payload["forklift"] = True
+            w.busy = True
+            self.env.process(self._run(w, t))
+
+    def _run(self, w: Worker, t: Task):
+        t0 = self.env.now
+        self.emit("task_start", "task", t.id, worker=w.id, order_id=t.payload.get("order_id"),
+                  info=t.kind, duration=t0 - t.created)       # duration here = waiting time
+        try:
+            yield from getattr(self, f"_do_{t.kind}")(w, t)
+        finally:
+            self.emit("task_end", "task", t.id, worker=w.id, order_id=t.payload.get("order_id"),
+                      info=t.kind, duration=self.env.now - t0)
+            if t.payload.get("forklift"):
+                self.forklifts_free += 1
+            w.busy = False
+            self._wake_dispatcher()
+
+    # ------------------------------------------------------------------ task bodies
+    def _do_putaway(self, w, t):
+        hu, lay = t.payload, self.layout
+        speed = self.sc.forklift_speed if hu.get("forklift") else w.speed
+        yield from self._move(w, hu["src"], speed)
+        yield self.env.timeout(self._dur(self.times.putaway_pickup))
+        slot = self.putaway.choose(self, hu)
+        if slot is None:
+            self.inv.overflow[hu["sku"]] += hu["qty"]
+            self.emit("putaway_blocked", "slot", None, worker=w.id, sku=hu["sku"], qty=hu["qty"],
+                      volume=hu["volume"])
+            return
+        self.inv.claim_space(slot, hu["volume"])
+        node = int(lay.slot_node[slot])
+        yield from self._move(w, node, speed)
+        yield self.env.timeout(self._dur(self.times.putaway_store))
+        self.inv.add(slot, hu["sku"], hu["qty"])
+        self.emit("stored", "slot", slot, worker=w.id, node=lay.names[node], sku=hu["sku"],
+                  qty=hu["qty"], slot=slot, volume=hu["volume"])
+
+    def _do_pick(self, w, t):
+        lay, tm = self.layout, self.times
+        stops = self.routing.order(self, w.node, t.payload["stops"])
+        for slot, sku, qty in stops:
+            node = int(lay.slot_node[slot])
+            yield from self._move(w, node, w.speed)
+            yield self.env.timeout(self._dur(tm.pick_base + tm.pick_per_unit * qty))
+            self.inv.remove(slot, sku, qty)
+            self.emit("picked", "order", t.payload["order_id"], worker=w.id, node=lay.names[node],
+                      order_id=t.payload["order_id"], sku=sku, qty=qty, slot=slot,
+                      volume=qty * self.uv[sku])
+        yield from self._move(w, lay.PACK, w.speed)
+        yield self.env.timeout(self._dur(tm.pack_drop))
+        self.emit("picked_order", "order", t.payload["order_id"], worker=w.id,
+                  order_id=t.payload["order_id"])
+        self.add_task("pack", lay.PACK, due=t.due, order_id=t.payload["order_id"],
+                      n_lines=t.payload["n_lines"])
+
+    def _do_pack(self, w, t):
+        yield from self._move(w, self.layout.PACK, w.speed)
+        yield self.env.timeout(self._dur(self.times.pack_base + self.times.pack_per_line * t.payload["n_lines"]))
+        oid = t.payload["order_id"]
+        self.emit("packed", "order", oid, worker=w.id, order_id=oid)
+        self.staged.append({"order_id": oid, "due": t.due})
+
+    def _do_return_check(self, w, t):
+        p = t.payload
+        yield from self._move(w, self.layout.RET, w.speed)
+        yield self.env.timeout(self._dur(self.times.return_inspect))
+        if self.rng.get("returns").random() < self.sc.return_restock_prob:
+            self.emit("return_restocked", "return", p["return_id"], worker=w.id, sku=p["sku"], qty=p["qty"])
+            self.add_putaway(p["sku"], p["qty"], p["qty"] * self.uv[p["sku"]], self.layout.RET)
+        else:
+            self.emit("return_disposed", "return", p["return_id"], worker=w.id, sku=p["sku"], qty=p["qty"])
+
+    # ------------------------------------------------------------------ run
+    def run(self):
+        self.seed_inventory()
+        self.env.process(self._dispatcher())
+        self.env.process(self._shipper())
+        self.env.process(self._shift_clock())
+        n_days = self.t_end / DAY
+        for w in self.workers:   # self-describing log: available time per worker
+            self.emit("worker_defined", "worker", w.id, worker=w.id, info=w.role,
+                      duration=(w.shift[1] - w.shift[0]) * 3600 * n_days)
+        proc = self.release.process(self)
+        if proc is not None:
+            self.env.process(proc)
+        self.env.process(self._arrivals(self._arrival_events()))
+        self.env.run(until=self.t_end)
+        return self.log
