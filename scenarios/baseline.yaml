@@ -1,0 +1,12 @@
+# Baseline scenario: one month, 10k orders, ~10k slots, manual picking + forklifts.
+name: baseline
+seed: 1
+workload: {days: 30, orders: 10000, skus: 2000}
+layout: {aisles: 10, positions: 25}
+docks: 2
+forklifts: 3
+strategies:
+  putaway: nearest          # random | nearest | abc
+  dispatching: nearest      # fifo | nearest | edd
+  release: immediate        # immediate | {name: wave, interval_min: 60}
+  routing: nearest_neighbor # as_given | nearest_neighbor | s_shape
