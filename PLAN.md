@@ -212,19 +212,23 @@ Jede Phase endet mit lauffähigem Stand, Tests und kurzer Doku; wir passen den P
 | Nicht reproduzierbare Ergebnisse | Seeds, versionierte Szenarien, Determinismus-Test in CI |
 | Datenqualität der Realdaten | Importer mit Validierungsbericht; Lücken explizit modellieren |
 
-## 13. Offene Fragen (für unsere Abstimmung)
+## 13. Entscheidungen (aus der Abstimmung)
 
-1. **SimPy** statt SymPy – passt das so?
-2. **Realdaten**: Gibt es schon Beispieldaten (Format, Zeitraum, Granularität)? Das bestimmt Detailgrad von Modell und Event-Schema.
-3. **Detailgrad der Bewegung**: Wegegraph mit Fahrzeiten (empfohlen) oder zunächst nur Zonen-zu-Zonen-Zeiten?
-4. **Lagerplätze**: Gleiche Fachgrößen oder echte 3D-Passung (Artikel in Fach mit Maßen)?
-5. **Personal**: nur manuell (Mitarbeiter + Handgeräte) oder auch Stapler/Fördertechnik/AGVs?
-6. **UI-Priorität**: schnell Streamlit-Dashboard, oder gleich eigenes Web-Frontend mit 2D-Animation?
-7. **Größenordnung**: Anzahl SKUs, Lagerplätze, Aufträge/Tag im Zielszenario?
-8. **Sprache** in Code/Doku: Englisch im Code, Deutsch in Doku/UI?
+1. **SimPy** statt SymPy – bestätigt.
+2. **Realdaten**: existieren noch nicht → synthetischer Generator (`data/synthetic.py`) erzeugt dieselben Tabellen, die später ein Importer für echte Daten liefern muss (`Workload`).
+3. **Wegegraph** mit Distanzen – umgesetzt.
+4. **UI**: Streamlit-Dashboard, lokal, mit **2D-Animation** (Plotly-Frames) – umgesetzt.
+5. **Zielgröße**: 1 Monat, ~10.000 Aufträge, ~10.000 Lagerplätze (Default-Szenario `scenarios/baseline.yaml`, Lauf ≈ 5 s).
+6. **Stapler** als Gerät, das bedient werden muss (Fahrer + Stapler-Pool); Rest manuell.
+7. Code Englisch, UI/Doku Deutsch. Ergebnisse werden direkt committet und gepusht.
 
-## 14. Nächste Schritte
+## 14. Status
 
-1. Diesen Plan gemeinsam durchgehen, offene Fragen klären.
-2. Phase 0 umsetzen (Repo-Gerüst, Event-Schema, Runner).
-3. Phase-1-Szenario konkret festlegen (Mini-Warehouse, das wir beide im Kopf haben).
+- [x] Phase 0: Gerüst, Event-Log (`docs/event-schema.md`), RNG-Streams, Szenario-Loader, Tests
+- [x] Phase 1: Durchlauf Eingang → Einlagerung → Pick → Pack → Versand, Retouren, Schichten, KPIs, CLI, Dashboard (KPIs, 2D-Ansicht, Strategievergleich)
+- [ ] Phase 2: Packplätze/Docks als begrenzte Ressourcen, Staus auf Wegen, Ladeeinheiten/Umpacken, Nachschub, Artikelmerkmale
+- [ ] Phase 3: weitere Strategien (Batching, Zonen-Picking, Slotting), Replikationen/Konfidenzintervalle
+- [ ] Phase 4: Realdaten-Importer, Replay-Modus, Kalibrierung, Validierung
+- [ ] Phase 5: Inspektion in der UI, Layout-Editor, Störungen
+
+Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).
