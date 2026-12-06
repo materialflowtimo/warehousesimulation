@@ -30,6 +30,8 @@ class Times(BaseModel):
     pack_per_line: float = 15.0
     pack_drop: float = 15.0
     return_inspect: float = 120.0
+    pick_oversize: float = 60.0       # handling per unit, oversize (forklift)
+    pack_oversize: float = 90.0       # extra packing/strapping time per oversize line
     noise: float = 0.2
 
 

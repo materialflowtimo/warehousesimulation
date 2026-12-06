@@ -22,11 +22,12 @@ class SyntheticConfig(BaseModel):
     return_rate: float = 0.06           # share of order lines returned
     initial_cover_days: float = 12.0
     max_hu_volume: float = 1500.0       # litres, largest handling unit (pallet)
+    oversize_share: float = 0.03        # share of SKUs that are oversize (long/bulky, own storage area)
 
 
 @dataclass
 class Workload:
-    """skus: sku, unit_volume, abc, hazmat | initial_stock: sku, qty |
+    """skus: sku, unit_volume, abc, hazmat, length_cm, width_cm, height_cm, oversize | initial_stock: sku, qty |
     deliveries: delivery_id, ts, sku, qty (one row = one handling unit) |
     orders: order_id, ts, due_ts, sku, qty (one row = one line) |
     returns: return_id, ts, sku, qty"""
@@ -63,7 +64,15 @@ def apply_surge(wl: Workload, day: int, factor: float, seed: int = 1) -> Workloa
 def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     rng = np.random.default_rng(seed)
     n = cfg.skus
-    uv = np.clip(rng.lognormal(np.log(6.0), 1.0, n), 0.3, 300.0).round(2)
+    uv0 = np.clip(rng.lognormal(np.log(6.0), 1.0, n), 0.3, 300.0)
+    side = np.cbrt(uv0 * 1000)                                   # cm of an equivalent cube
+    a, b = np.exp(rng.normal(0, 0.3, n)), np.exp(rng.normal(0, 0.3, n))
+    dl, dw = np.minimum(side * a, 115), np.minimum(side * b, 75)
+    dh = np.minimum(uv0 * 1000 / (dl * dw), 150)
+    oversize = rng.random(n) < cfg.oversize_share
+    k = int(oversize.sum())
+    dl[oversize], dw[oversize], dh[oversize] = rng.uniform(160, 300, k), rng.uniform(60, 150, k), rng.uniform(40, 120, k)
+    uv = (dl * dw * dh / 1000).round(2)                          # volume consistent with dimensions
     pop = 1.0 / np.arange(1, n + 1) ** 0.8
     rng.shuffle(pop)
     pop /= pop.sum()
@@ -97,7 +106,9 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     rank = demand.rank(ascending=False, method="first")
     abc = np.where(rank <= 0.2 * n, "A", np.where(rank <= 0.5 * n, "B", "C"))
     skus = pd.DataFrame({"sku": sku_ids, "unit_volume": uv, "abc": abc,
-                         "hazmat": np.random.default_rng(seed + 7).random(n) < 0.03})
+                         "hazmat": (np.random.default_rng(seed + 7).random(n) < 0.03) & ~oversize,
+                         "length_cm": dl.round(1), "width_cm": dw.round(1), "height_cm": dh.round(1),
+                         "oversize": oversize})
 
     init = np.ceil(per_day * cfg.initial_cover_days).astype(int)
     init[demand.values == 0] = 0
@@ -107,21 +118,24 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     # inbound: weekly replenishment per sku, chunked into handling units, weekdays 06-14
     drows, did = [], 0
     uvmap = dict(zip(sku_ids, uv))
+    delivered: dict[str, int] = {}
     for w in range(int(np.ceil(cfg.days / 7))):
-        wk = demand.copy()
         lo, hi = w * 7, min(cfg.days, (w + 1) * 7)
-        wk = orders[(orders.ts >= lo * DAY) & (orders.ts < hi * DAY)].groupby("sku").qty.sum()
+        cum = orders[orders.ts < hi * DAY].groupby("sku").qty.sum()     # cumulative demand so far
         n_deliv = 6
         arr = [(lo + rng.integers(0, 5)) * DAY + rng.uniform(6, 14) * 3600 for _ in range(n_deliv)]
         arr = [t for t in arr if t < cfg.days * DAY]
-        for sku, q in wk.items():
-            q = int(np.ceil(q * 1.05))
+        for sku, c in cum.items():
+            q = int(np.ceil(c * 1.02)) - delivered.get(sku, 0)           # keep total inbound ~ total demand
+            if q <= 0:
+                continue
+            delivered[sku] = delivered.get(sku, 0) + q
             max_q = max(1, int(cfg.max_hu_volume // uvmap[sku]))
             d = int(rng.integers(0, len(arr)))
             while q > 0:
-                c = min(q, max_q)
-                drows.append((f"D{w:02d}{d:02d}", arr[d] + 0.0, sku, c))
-                q -= c
+                c_ = min(q, max_q)
+                drows.append((f"D{w:02d}{d:02d}", arr[d] + 0.0, sku, c_))
+                q -= c_
     deliveries = pd.DataFrame(drows, columns=["delivery_id", "ts", "sku", "qty"]).sort_values("ts")
     deliveries = deliveries.reset_index(drop=True)
 
