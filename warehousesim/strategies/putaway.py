@@ -44,6 +44,9 @@ class NearestPutaway(_Fit):
 @register("putaway", "abc")
 class AbcPutaway(_Fit):
     """A-items close to packing, C-items far away, B-items near the source."""
+    def __init__(self, c_weight: float = 0.5):
+        self.c_weight = c_weight      # 0 = C-items just go nearest; >0 pushes them away from packing
+
     def choose(self, sim, hu):
         idx, waste = self._cands(sim, hu)
         if idx.size == 0:
@@ -54,7 +57,24 @@ class AbcPutaway(_Fit):
         if cls == "A":
             cost = lay.D[lay.PACK, nodes]
         elif cls == "C":
-            cost = -lay.D[lay.PACK, nodes] * 0.5
+            cost = lay.D[hu["src"], nodes] - lay.D[lay.PACK, nodes] * self.c_weight
+        else:
+            cost = lay.D[hu["src"], nodes]
+        return int(idx[np.argmin(cost + waste)])
+
+
+@register("putaway", "same_sku")
+class SameSkuPutaway(_Fit):
+    """Store next to existing stock of the same SKU (keeps pick faces compact); else nearest."""
+    def choose(self, sim, hu):
+        idx, waste = self._cands(sim, hu)
+        if idx.size == 0:
+            return None
+        lay = sim.layout
+        nodes = lay.slot_node[idx]
+        have = list(sim.inv.sku_slots.get(hu["sku"], {}))
+        if have:
+            cost = lay.D[np.ix_(lay.slot_node[have], nodes)].min(axis=0)
         else:
             cost = lay.D[hu["src"], nodes]
         return int(idx[np.argmin(cost + waste)])

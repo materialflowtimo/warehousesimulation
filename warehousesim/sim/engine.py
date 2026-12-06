@@ -201,21 +201,43 @@ class Warehouse:
         self.release.on_arrival(self, o)
 
     def release_order(self, o):
-        lay = self.layout
-        stops = []
-        for sku, qty in o["lines"]:
-            got = self.inv.allocate(sku, qty, lay.PACK)
-            short = qty - sum(q for _, q in got)
-            if short:
-                self.emit("line_short", "order", o["id"], order_id=o["id"], sku=sku, qty=short)
-            stops += [(slot, sku, q) for slot, q in got]
-            self._check_replen(sku)
-        if not stops:
-            self.emit("order_cancelled", "order", o["id"], order_id=o["id"], info="no stock")
+        self.release_batch([o])
+
+    def order_volume(self, o) -> float:
+        return sum(q * self.uv[sku] for sku, q in o["lines"])
+
+    def order_aisles(self, o) -> set[int]:
+        """Aisles an order will (approximately) visit: nearest stocked slot per line. No reservation."""
+        lay, out = self.layout, set()
+        for sku, _ in o["lines"]:
+            slots = self.inv.sku_slots.get(sku)
+            if slots:
+                s = min(slots, key=lambda x: (bool(lay.slot_reserve[x]), lay.D[lay.PACK, lay.slot_node[x]]))
+                out.add(int(lay.aisle_of[lay.slot_node[s]]))
+        return out
+
+    def release_batch(self, orders):
+        """Allocate stock and create ONE pick task for a group of orders (cart)."""
+        lay, stops, live = self.layout, [], []
+        for o in orders:
+            n0 = len(stops)
+            for sku, qty in o["lines"]:
+                got = self.inv.allocate(sku, qty, lay.PACK)
+                short = qty - sum(q for _, q in got)
+                if short:
+                    self.emit("line_short", "order", o["id"], order_id=o["id"], sku=sku, qty=short)
+                stops += [(slot, sku, q, o["id"]) for slot, q in got]
+                self._check_replen(sku)
+            if len(stops) == n0:
+                self.emit("order_cancelled", "order", o["id"], order_id=o["id"], info="no stock")
+                continue
+            self.emit("order_released", "order", o["id"], order_id=o["id"],
+                      info=f"batch={len(orders)}" if len(orders) > 1 else None)
+            live.append(dict(id=o["id"], due=o["due"], n_lines=len(o["lines"])))
+        if not live:
             return
-        self.emit("order_released", "order", o["id"], order_id=o["id"])
-        self.add_task("pick", int(lay.slot_node[stops[0][0]]), due=o["due"],
-                      order_id=o["id"], stops=stops, n_lines=len(o["lines"]))
+        self.add_task("pick", int(lay.slot_node[stops[0][0]]), due=min(x["due"] for x in live),
+                      order_id=live[0]["id"], orders=live, stops=stops)
 
     def _check_replen(self, sku):
         if sku in self.replen_pending:
@@ -344,20 +366,19 @@ class Warehouse:
     def _do_pick(self, w, t):
         lay, tm = self.layout, self.times
         stops = self.routing.order(self, w.node, t.payload["stops"])
-        for slot, sku, qty in stops:
+        for slot, sku, qty, oid in stops:
             node = int(lay.slot_node[slot])
             yield from self._goto(w, node, w.speed)
             yield self.env.timeout(self._dur(tm.pick_base + tm.pick_per_unit * qty))
             self.inv.remove(slot, sku, qty)
-            self.emit("picked", "order", t.payload["order_id"], worker=w.id, node=lay.names[node],
-                      order_id=t.payload["order_id"], sku=sku, qty=qty, slot=slot,
+            self.emit("picked", "order", oid, worker=w.id, node=lay.names[node],
+                      order_id=oid, sku=sku, qty=qty, slot=slot,
                       volume=qty * self.uv[sku])
         yield from self._goto(w, lay.PACK, w.speed)
         yield self.env.timeout(self._dur(tm.pack_drop))
-        self.emit("picked_order", "order", t.payload["order_id"], worker=w.id,
-                  order_id=t.payload["order_id"])
-        self.add_task("pack", lay.PACK, due=t.due, order_id=t.payload["order_id"],
-                      n_lines=t.payload["n_lines"])
+        for o in t.payload["orders"]:
+            self.emit("picked_order", "order", o["id"], worker=w.id, order_id=o["id"])
+            self.add_task("pack", lay.PACK, due=o["due"], order_id=o["id"], n_lines=o["n_lines"])
 
     def _do_pack(self, w, t):
         yield from self._goto(w, self.layout.PACK, w.speed)

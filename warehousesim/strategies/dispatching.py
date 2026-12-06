@@ -25,3 +25,35 @@ class EarliestDueDate(DispatchingRule):
     """Earliest due date first; tasks without due date by age."""
     def select(self, sim, worker, tasks):
         return min(tasks, key=lambda t: (t.due, t.created))
+
+
+@register("dispatching", "downstream_first")
+class DownstreamFirst(DispatchingRule):
+    """Serve tasks closer to shipping first (pack > pick > return > putaway > replenish), then nearest.
+    Keeps work-in-process low."""
+    ORDER = {"pack": 0, "pick": 1, "return_check": 2, "putaway": 3, "replenish": 4}
+
+    def select(self, sim, worker, tasks):
+        D = sim.layout.D
+        return min(tasks, key=lambda t: (self.ORDER.get(t.kind, 9), D[worker.node, t.node]))
+
+
+@register("dispatching", "zone")
+class Zone(DispatchingRule):
+    """Each worker is bound to one aisle band; prefers tasks in the own band (nearest first),
+    helps out elsewhere only when the own band is empty."""
+    def __init__(self, zones: int = 3):
+        self.zones = zones
+
+    def select(self, sim, worker, tasks):
+        lay = sim.layout
+        n = lay.cfg.aisles
+        mine = int("".join(c for c in worker.id if c.isdigit()) or 0) % self.zones
+
+        def band(t):
+            a = int(lay.aisle_of[t.node])
+            return -1 if a < 0 else a * self.zones // n
+
+        own = [t for t in tasks if band(t) in (mine, -1)]
+        pool = own or tasks
+        return min(pool, key=lambda t: lay.D[worker.node, t.node])
