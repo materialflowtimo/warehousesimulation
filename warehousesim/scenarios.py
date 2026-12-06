@@ -41,6 +41,14 @@ class StrategySpec(BaseModel):
     routing: str | dict = "nearest_neighbor"
 
 
+class Disruptions(BaseModel):
+    forklift_mtbf_h: float = 0.0     # mean time between forklift breakdowns (0 = off); 1 forklift down at a time
+    forklift_mttr_h: float = 2.0     # mean repair time
+    absence_prob: float = 0.0        # probability that a worker is absent on a given day
+    surge_day: int = -1              # day with extra orders (-1 = off)
+    surge_factor: float = 1.0        # 2.0 = twice the orders on that day
+
+
 class Scenario(BaseModel):
     name: str = "baseline"
     seed: int = 1
@@ -64,6 +72,7 @@ class Scenario(BaseModel):
         WorkerGroup(role="packer", count=1, skills=["pack"], shift=(14, 22)),
     ]
     strategies: StrategySpec = Field(default_factory=StrategySpec)
+    disruptions: Disruptions = Field(default_factory=Disruptions)
 
     def with_staffing(self, pickers: int, drivers: int, packers: int) -> "Scenario":
         """Copy with the standard early/late shift crews of the given size (per shift)."""

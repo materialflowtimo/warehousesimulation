@@ -9,7 +9,7 @@ import simpy
 
 from ..core.eventlog import EventLog
 from ..core.rng import RngStreams
-from ..data.synthetic import DAY, Workload
+from ..data.synthetic import DAY, Workload, apply_surge
 from ..model.inventory import Inventory
 from ..model.layout import Layout
 from ..scenarios import Scenario
@@ -37,17 +37,20 @@ class Worker:
     node: int
     shift: tuple[float, float] = (0.0, 24.0)
     busy: bool = False
+    absent_day: int = -1
     aisle: int = -1
     token: object = None
 
     def on_shift(self, now: float) -> bool:
         h = (now % DAY) / 3600
-        return self.shift[0] <= h < self.shift[1]
+        return self.shift[0] <= h < self.shift[1] and self.absent_day != int(now // DAY)
 
 
 class Warehouse:
     def __init__(self, sc: Scenario, wl: Workload, layout: Layout | None = None):
-        self.sc, self.wl = sc, wl
+        self.sc = sc
+        self.wl = apply_surge(wl, sc.disruptions.surge_day, sc.disruptions.surge_factor, sc.seed)
+        wl = self.wl
         self.layout = layout or Layout(sc.layout)
         self.env = simpy.Environment()
         self.log = EventLog()
@@ -73,7 +76,8 @@ class Warehouse:
                        if sc.aisle_capacity > 0 else None)
 
         self.docks = simpy.Resource(self.env, sc.docks)
-        self.forklifts_free = sc.forklifts
+        self.forklifts_free = sc.forklifts      # total - in use (broken ones are still counted here)
+        self.forklifts_down = 0
         self.tasks: dict[str, list[Task]] = {k: [] for k in ("pick", "putaway", "replenish", "pack", "return_check")}
         self._ids = itertools.count(1)
         self._wake = self.env.event()
@@ -176,13 +180,15 @@ class Warehouse:
 
     def _arrival_events(self):
         ev = []
-        for oid, g in self.wl.orders.groupby("order_id", sort=False):
-            ev.append((float(g.ts.iloc[0]), "order", dict(
-                id=oid, ts=float(g.ts.iloc[0]), due=float(g.due_ts.iloc[0]),
-                lines=list(zip(g.sku, g.qty.astype(int))))))
-        for did, g in self.wl.deliveries.groupby("delivery_id", sort=False):
-            ev.append((float(g.ts.iloc[0]), "delivery",
-                       dict(id=did, lines=list(zip(g.sku, g.qty.astype(int))))))
+        o = self.wl.orders.groupby("order_id", sort=False).agg(
+            ts=("ts", "first"), due=("due_ts", "first"), skus=("sku", list), qtys=("qty", list))
+        for oid, ts, due, skus, qtys in zip(o.index, o.ts, o.due, o.skus, o.qtys):
+            ev.append((float(ts), "order", dict(id=oid, ts=float(ts), due=float(due),
+                                                lines=list(zip(skus, map(int, qtys))))))
+        d = self.wl.deliveries.groupby("delivery_id", sort=False).agg(
+            ts=("ts", "first"), skus=("sku", list), qtys=("qty", list))
+        for did, ts, skus, qtys in zip(d.index, d.ts, d.skus, d.qtys):
+            ev.append((float(ts), "delivery", dict(id=did, lines=list(zip(skus, map(int, qtys))))))
         for r in self.wl.returns.itertuples():
             ev.append((float(r.ts), "return", dict(id=r.return_id, sku=r.sku, qty=int(r.qty))))
         ev.sort(key=lambda e: e[0])
@@ -302,6 +308,31 @@ class Warehouse:
                     self._wake_dispatcher()
             day += 1
 
+    def _disruptions(self):
+        d, rng = self.sc.disruptions, self.rng.get("disruptions")
+        if d.absence_prob > 0:
+            def absences():
+                day = 0
+                while day * DAY <= self.t_end:
+                    for w in self.workers:
+                        if rng.random() < d.absence_prob:
+                            w.absent_day = day
+                            self.log.emit(day * DAY, "worker_absent", "worker", w.id, worker=w.id)
+                    yield self.env.timeout(DAY)
+                    day += 1
+            self.env.process(absences())
+        if d.forklift_mtbf_h > 0:
+            def breakdowns():
+                while True:
+                    yield self.env.timeout(float(rng.exponential(d.forklift_mtbf_h * 3600)))
+                    self.forklifts_down = min(self.forklifts_down + 1, self.sc.forklifts)
+                    self.emit("forklift_down", "equipment", None, info=f"down={self.forklifts_down}")
+                    yield self.env.timeout(float(rng.exponential(d.forklift_mttr_h * 3600)))
+                    self.forklifts_down = max(0, self.forklifts_down - 1)
+                    self.emit("forklift_up", "equipment", None, info=f"down={self.forklifts_down}")
+                    self._wake_dispatcher()
+            self.env.process(breakdowns())
+
     def _dispatcher(self):
         while True:
             yield self._wake
@@ -315,7 +346,7 @@ class Warehouse:
             elig = []
             for k in w.skills:
                 for t in self.tasks[k]:
-                    if t.payload.get("needs_forklift") and self.forklifts_free <= 0:
+                    if t.payload.get("needs_forklift") and self.forklifts_free - self.forklifts_down <= 0:
                         continue
                     elig.append(t)
             if not elig:
@@ -435,6 +466,7 @@ class Warehouse:
         self.env.process(self._dispatcher())
         self.env.process(self._shipper())
         self.env.process(self._shift_clock())
+        self._disruptions()
         n_days = self.t_end / DAY
         for w in self.workers:   # self-describing log: available time per worker
             self.emit("worker_defined", "worker", w.id, worker=w.id, info=w.role,
