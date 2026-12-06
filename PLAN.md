@@ -231,4 +231,6 @@ Jede Phase endet mit lauffähigem Stand, Tests und kurzer Doku; wir passen den P
 - [x] Phase 4: WMS-CSV-Import mit Bereinigungsbericht, Replay, Kalibrierung der Handlingzeiten, Validierung (KS, MAPE, Aufgabendauern), Entscheidungs-Replay Einlagerung, Fake-Real-Datensatz (`docs/real-data.md`)
 - [x] Phase 5: Inspektion (Auftrag, Mitarbeiter-Gantt, Heatmaps), parametrischer Layout-Editor mit Vorschau, Störungen (Stapler-Ausfall, Abwesenheit, Nachfragespitze), Personal-Optimierer, schnellerer Event-Aufbau (Monat ≈ 3,6 s)
 
+Einlagerstrategien: random, nearest, same_sku, abc (A nah am Packplatz), full_turnover (Einzelrang je Artikel, statisch mit Vorwissen), full_turnover_dynamic (Rang nur aus bisherigen Picks), replay.
+
 Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).

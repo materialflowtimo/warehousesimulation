@@ -99,3 +99,31 @@ class ReplayPutaway(_Fit):
                 if m.any():
                     return int(idx[m][np.argmin(waste[m])])
         return self.fallback.choose(sim, hu)
+
+
+@register("putaway", "full_turnover")
+class FullTurnover(_Fit):
+    """Rank every SKU individually by pick frequency. The fastest mover gets the slot closest to the
+    packing area, the slowest one the farthest: the target distance is the SKU's rank percentile within
+    the distance distribution of all fitting slots. `spread` < 1 keeps even the slowest movers closer.
+    This class ranks with hindsight (whole workload); see FullTurnoverDynamic for the realistic one."""
+    dynamic = False
+
+    def __init__(self, spread: float = 1.0):
+        self.spread = spread
+
+    def choose(self, sim, hu):
+        idx, waste = self._cands(sim, hu)
+        if idx.size == 0:
+            return None
+        lay = sim.layout
+        d = lay.D[lay.PACK, lay.slot_node[idx]]
+        p = sim.turnover_pct(hu["sku"], self.dynamic) * self.spread
+        target = np.quantile(d, p)
+        return int(idx[np.argmin(np.abs(d - target) + waste)])
+
+
+@register("putaway", "full_turnover_dynamic")
+class FullTurnoverDynamic(FullTurnover):
+    """Same, but the ranking only uses picks that already happened (refreshed hourly)."""
+    dynamic = True

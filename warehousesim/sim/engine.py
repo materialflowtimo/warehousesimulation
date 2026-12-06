@@ -5,6 +5,7 @@ import itertools
 from dataclasses import dataclass, field
 
 import numpy as np
+import pandas as pd
 import simpy
 
 from ..core.eventlog import EventLog
@@ -71,6 +72,12 @@ class Warehouse:
         self.hazmat = dict(zip(wl.skus.sku, wl.skus.hazmat))
         self.daily_demand = (wl.orders.groupby("sku").qty.sum() / max(1.0, wl.horizon / DAY)).to_dict()
         self.replen_pending: set[str] = set()
+        # turnover ranking: static (hindsight, from the whole workload) and dynamic (from picks so far)
+        freq = wl.orders.groupby("sku").size().reindex(wl.skus.sku).fillna(0)
+        self.static_pct = self._percentiles(freq.to_dict())
+        self.pick_lines: dict[str, int] = {}
+        self._dyn_pct: dict[str, float] = {}
+        self._dyn_t = -1e18
         self.pack_stations = simpy.Resource(self.env, sc.pack_stations)
         self.aisles = ([simpy.Resource(self.env, sc.aisle_capacity) for _ in range(sc.layout.aisles)]
                        if sc.aisle_capacity > 0 else None)
@@ -111,6 +118,25 @@ class Warehouse:
                   order_id=payload.get("order_id"), info=kind)
         self._wake_dispatcher()
         return t
+
+    @staticmethod
+    def _percentiles(freq: dict[str, float]) -> dict[str, float]:
+        """0.0 = fastest mover ... 1.0 = slowest; ties share the mean rank; zero-frequency SKUs get 1.0."""
+        s = pd.Series(freq, dtype=float)
+        pos = s[s > 0]
+        if pos.empty:
+            return {}
+        pct = (pos.rank(ascending=False, method="average") - 1) / max(1, len(pos) - 1)
+        out = pct.to_dict()
+        out.update({k: 1.0 for k in s.index[s <= 0]})
+        return out
+
+    def turnover_pct(self, sku: str, dynamic: bool) -> float:
+        if not dynamic:
+            return self.static_pct.get(sku, 1.0)
+        if self.env.now - self._dyn_t > 3600:
+            self._dyn_pct, self._dyn_t = self._percentiles(self.pick_lines), self.env.now
+        return self._dyn_pct.get(sku, 0.5)       # no pick history yet: middle
 
     def hazmat_ok(self, sku):
         return self._hz[bool(self.hazmat.get(sku, False))]
@@ -402,6 +428,7 @@ class Warehouse:
             yield from self._goto(w, node, w.speed)
             yield self.env.timeout(self._dur(tm.pick_base + tm.pick_per_unit * qty))
             self.inv.remove(slot, sku, qty)
+            self.pick_lines[sku] = self.pick_lines.get(sku, 0) + 1
             self.emit("picked", "order", oid, worker=w.id, node=lay.names[node],
                       order_id=oid, sku=sku, qty=qty, slot=slot,
                       volume=qty * self.uv[sku])

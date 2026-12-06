@@ -1,0 +1,7 @@
+# same comparison in a smaller warehouse (~2.9k slots, fuller racks)
+# python -m warehousesim sweep experiments/putaway_turnover_tight.yaml --out runs/turnover_tight
+base: scenarios/baseline.yaml
+override: {workload.days: 14, workload.orders: 4700, layout.aisles: 6, layout.positions: 12}
+seeds: [1, 2, 3]
+grid:
+  strategies.putaway: [random, nearest, abc, full_turnover, {name: full_turnover, spread: 0.5}, full_turnover_dynamic]
