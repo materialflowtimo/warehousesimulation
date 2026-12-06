@@ -1,0 +1,7 @@
+run,replications,strategies.putaway,strategies.release,staffing,disruptions.surge_day,disruptions.surge_factor
+basis,3,,,,,
+zufaellig,3,random,,,,
+abc,3,abc,,,,
+batching,3,,"batch(max_orders=4, interval_min=15)",,,
+wenig_personal,3,,,2/1/1,,
+spitze,3,,,,8.0,2.0

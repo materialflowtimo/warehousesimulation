@@ -230,3 +230,32 @@ def test_scenario_files_extends_overrides_dump(tmp_path):
     (tmp_path / "b.yaml").write_text("extends: a.yaml\nworkload: {days: 3}\n")
     b = Scenario.from_yaml(tmp_path / "b.yaml")
     assert b.name == "a" and b.seed == 5 and b.workload.days == 3
+
+
+def test_experiment_plan_csv_xlsx_errors(tmp_path):
+    import io
+
+    from warehousesim.experiments.plan import build_runs, execute, read_plan, results_xlsx, summarize_runs, template_files
+    base = small()
+    base.workload.orders = 200
+    # semicolon CSV with decimal comma, strategy parameters, staffing
+    csv = "run;replications;strategies.putaway;strategies.release;staffing;workload.return_rate\n" \
+          "a;2;;;;0,03\nb;1;abc;batch(max_orders=3, interval_min=20);2/1/1;\n"
+    plan = read_plan(io.StringIO(csv), "plan.csv")
+    runs, errs = build_runs(plan, base)
+    assert not errs and [r.seeds for r in runs] == [[1, 2], [1]]
+    assert runs[0].scenario.workload.return_rate == 0.03
+    assert runs[1].scenario.strategies.release == {"name": "batch", "max_orders": 3, "interval_min": 20}
+    df = execute(runs)
+    summ = summarize_runs(df, runs)
+    assert len(df) == 3 and list(summ.run) == ["a", "b"] and "on_time_rate" in summ
+    assert len(results_xlsx(plan, summ, df)) > 1000
+    # Excel round trip of the shipped template
+    _, xlsx = template_files()
+    p2 = read_plan(io.BytesIO(xlsx), "plan.xlsx")
+    r2, e2 = build_runs(p2, base)
+    assert not e2 and len(r2) == 6
+    # all problems are reported with row numbers
+    bad = read_plan(io.StringIO("run,strategies.putaway,layout.gibtsnicht,staffing\nx,nope,1,\ny,abc,,3/1\n"), "b.csv")
+    _, errs = build_runs(bad, base)
+    assert len(errs) == 2 and "Zeile 2" in errs[0] and "Zeile 3" in errs[1]
