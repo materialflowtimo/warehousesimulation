@@ -227,7 +227,7 @@ Jede Phase endet mit lauffähigem Stand, Tests und kurzer Doku; wir passen den P
 - [x] Phase 0: Gerüst, Event-Log (`docs/event-schema.md`), RNG-Streams, Szenario-Loader, Tests
 - [x] Phase 1: Durchlauf Eingang → Einlagerung → Pick → Pack → Versand, Retouren, Schichten, KPIs, CLI, Dashboard (KPIs, 2D-Ansicht, Strategievergleich)
 - [x] Phase 2: begrenzte Packplätze, Gangstaus (Kapazität je Gang), Reserve-/Vorderlager mit Nachschub, Gefahrgut-Zone
-- [ ] Phase 3: weitere Strategien (Batching, Zonen-Picking, Slotting), Replikationen/Konfidenzintervalle
+- [x] Phase 3: Batching (Cart-Volumen), Zonen-Dispatching, downstream_first, same_sku-Einlagerung, Replikationen + Konfidenzintervalle + gepaarte Vergleiche (`warehousesim sweep`)
 - [ ] Phase 4: Realdaten-Importer, Replay-Modus, Kalibrierung, Validierung
 - [ ] Phase 5: Inspektion in der UI, Layout-Editor, Störungen
 

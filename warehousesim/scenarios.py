@@ -65,6 +65,19 @@ class Scenario(BaseModel):
     ]
     strategies: StrategySpec = Field(default_factory=StrategySpec)
 
+    def with_staffing(self, pickers: int, drivers: int, packers: int) -> "Scenario":
+        """Copy with the standard early/late shift crews of the given size (per shift)."""
+        sc = self.model_copy(deep=True)
+        sc.workers = [
+            WorkerGroup(role="picker", count=pickers, skills=["pick", "return_check"], shift=(6, 14)),
+            WorkerGroup(role="picker", count=pickers, skills=["pick", "return_check"], shift=(14, 22)),
+            WorkerGroup(role="driver", count=drivers, skills=["putaway", "replenish"], start="IN", shift=(6, 14)),
+            WorkerGroup(role="driver", count=drivers, skills=["putaway", "replenish"], start="IN", shift=(14, 22)),
+            WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(6, 14)),
+            WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(14, 22)),
+        ]
+        return sc
+
     @classmethod
     def from_yaml(cls, path: str | Path) -> "Scenario":
         return cls.model_validate(yaml.safe_load(Path(path).read_text()))

@@ -93,3 +93,22 @@ def test_pack_stations_limit():
     sc.workload.orders = 1200
     ev, _ = run(sc)
     assert (ev.event == "pack_wait").sum() > 0
+
+
+def test_batch_release_reduces_pick_tasks():
+    ev1, _ = run(small(release={"name": "batch", "interval_min": 10, "max_orders": 4}))
+    ev0, _ = run(small(release="immediate"))
+    n = lambda e: ((e.event == "task_created") & (e["info"] == "pick")).sum()  # noqa: E731
+    assert n(ev1) < n(ev0)
+    ot = order_table(ev1).dropna(subset=["shipped"])
+    assert len(ot) > 250
+
+
+def test_sweep_and_ci():
+    from warehousesim.experiments.runner import paired_diff, summarize, sweep
+    df = sweep(small(), {"strategies.putaway": ["random", "nearest"]}, seeds=(1, 2, 3), processes=1)
+    assert len(df) == 6
+    s = summarize(df, ["strategies.putaway"])
+    assert "walked_km_total_ci" in s and (s.n == 3).all()
+    pd_ = paired_diff(df, ["strategies.putaway"], ("random",), "walked_km_total")
+    assert len(pd_) == 2

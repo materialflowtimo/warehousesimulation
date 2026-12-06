@@ -1,0 +1,8 @@
+# python -m warehousesim sweep experiments/phase3_release_dispatch.yaml --out runs/phase3
+base: scenarios/baseline.yaml
+override: {workload.days: 14, workload.orders: 4700}
+seeds: [1, 2, 3]
+grid:
+  staffing: [[2, 1, 1]]
+  strategies.release: [immediate, {name: wave, interval_min: 60}, {name: batch, interval_min: 15, max_orders: 4}]
+  strategies.dispatching: [fifo, nearest, downstream_first, zone]
