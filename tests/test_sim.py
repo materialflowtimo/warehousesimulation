@@ -51,7 +51,7 @@ def test_invariants():
     assert final == q("stock_init") + q("stored") - q("picked")
 
 
-@pytest.mark.parametrize("cat,names", [(c, list(r)) for c, r in REGISTRY.items()])
+@pytest.mark.parametrize("cat,names", [(c, [n for n in r if n != "replay"]) for c, r in REGISTRY.items()])
 def test_every_strategy_runs(cat, names):
     for n in names:
         spec = {"name": n, "interval_min": 30} if n == "wave" else n
@@ -112,3 +112,46 @@ def test_sweep_and_ci():
     assert "walked_km_total_ci" in s and (s.n == 3).all()
     pd_ = paired_diff(df, ["strategies.putaway"], ("random",), "walked_km_total")
     assert len(pd_) == 2
+
+
+def test_wms_roundtrip_validate_calibrate(tmp_path):
+    from warehousesim.analysis.validation import validate
+    from warehousesim.data.calibration import calibrate_times
+    from warehousesim.data.fake_real import make
+    from warehousesim.data.wms import import_wms, scenario_for
+    make(tmp_path, days=4, orders=300)
+    wl, real, rep = import_wms(tmp_path)
+    assert wl.orders.order_id.nunique() == 300 and len(wl.skus) == 2000 and real.tasks is not None
+    base = scenario_for(wl, Scenario().with_staffing(3, 1, 2))
+    base.strategies.release = {"name": "batch", "interval_min": 20, "max_orders": 3}
+    ev, _ = run(base, wl)
+    v0 = validate(real, ev)
+    base.times, _ = calibrate_times(base, wl, real.tasks, iterations=3)
+    v1 = validate(real, run(base, wl)[0])
+    assert v1.tasks.rel_error.mean() < v0.tasks.rel_error.mean()
+
+
+def test_import_reports_bad_rows(tmp_path):
+    from warehousesim.data.fake_real import make
+    from warehousesim.data.wms import import_wms
+    make(tmp_path, days=3, orders=100)
+    df = pd.read_csv(tmp_path / "orders.csv")
+    df.loc[0, "qty"] = 0
+    df.loc[1, "sku"] = "UNKNOWN"
+    df.to_csv(tmp_path / "orders.csv", index=False)
+    _, _, rep = import_wms(tmp_path)
+    assert any("dropped 2" in m for m in rep.messages)
+
+
+def test_replay_putaway_follows_decisions(tmp_path):
+    from warehousesim.data.fake_real import make
+    from warehousesim.data.wms import import_wms, scenario_for
+    make(tmp_path, days=3, orders=200)
+    wl, real, _ = import_wms(tmp_path)
+    sc = scenario_for(wl, Scenario().with_staffing(3, 1, 2))
+    sc.strategies.putaway = {"name": "replay", "path": str(tmp_path / "putaways.csv")}
+    ev, _ = run(sc, wl)
+    rec = pd.read_csv(tmp_path / "putaways.csv").set_index("key").node
+    st = ev[(ev.event == "stored") & ev["info"].isin(rec.index)]
+    assert len(st) > 50
+    assert (st.node.values == rec.loc[st["info"]].values).mean() > 0.9
