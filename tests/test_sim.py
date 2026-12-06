@@ -181,3 +181,15 @@ def test_min_staffing_and_inspect():
     oid = ev[ev.event == "shipped"].order_id.iloc[0]
     assert len(ins.order_events(ev, oid)) >= 5 and len(ins.order_steps(ev, oid)) >= 3
     assert ins.pick_heatmap(ev, wh.layout) is not None
+
+
+def test_full_turnover_ranks_fast_movers_closer():
+    import numpy as np
+    sc = small(putaway="full_turnover")
+    ev, wh = run(sc)
+    lay = wh.layout
+    st = ev[ev.event == "stored"]
+    d = st.slot.map(lambda s: lay.D[lay.PACK, lay.slot_node[int(s)]])
+    pct = st.sku.map(wh.static_pct)
+    assert len(st) > 30 and np.corrcoef(pct, d)[0, 1] > 0.3     # slower movers end up farther away
+    assert 0.0 <= min(wh.static_pct.values()) and max(wh.static_pct.values()) <= 1.0

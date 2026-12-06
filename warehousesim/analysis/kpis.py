@@ -52,6 +52,7 @@ def kpis(ev: pd.DataFrame, horizon: float) -> dict:
     }
     for role, g in wt.groupby("role"):
         k[f"util_{role}"] = float(g.utilization.mean())
+        k[f"walked_km_{role}"] = float(g.walked_km.sum())
     ts = ev[(ev.event == "task_start") & (ev["info"] == "putaway")]
     k["putaway_wait_min_mean"] = float(ts.duration.mean() / 60) if len(ts) else np.nan
     return k

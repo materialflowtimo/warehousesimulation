@@ -20,7 +20,7 @@ from ..model.layout import Layout
 from ..scenarios import Scenario
 
 DEFAULT_METRICS = ["on_time_rate", "lead_time_h_mean", "lead_time_h_p95", "walked_km_total",
-                   "putaway_wait_min_mean", "aisle_wait_h_total", "util_picker", "util_driver", "util_packer"]
+                   "walked_km_picker", "walked_km_driver", "putaway_wait_min_mean", "aisle_wait_h_total", "util_picker", "util_driver", "util_packer"]
 
 
 def set_path(sc: Scenario, path: str, value) -> None:
