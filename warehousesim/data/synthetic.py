@@ -38,6 +38,28 @@ class Workload:
     horizon: float
 
 
+def apply_surge(wl: Workload, day: int, factor: float, seed: int = 1) -> Workload:
+    """Extra orders on one day: clones of that day's orders, jittered in time (demand peak)."""
+    if factor <= 1.0 or day < 0:
+        return wl
+    rng = np.random.default_rng(seed + 13)
+    o = wl.orders
+    today = o[(o.ts >= day * DAY) & (o.ts < (day + 1) * DAY)]
+    ids = today.order_id.unique()
+    n_extra = int(round(len(ids) * (factor - 1)))
+    if n_extra == 0:
+        return wl
+    pick = rng.choice(ids, n_extra, replace=True)
+    parts = []
+    for k, oid in enumerate(pick):
+        g = today[today.order_id == oid].copy()
+        g["order_id"] = f"{oid}x{k}"
+        g["ts"] = np.clip(g.ts.iloc[0] + rng.uniform(-2, 2) * 3600, day * DAY + 6 * 3600, day * DAY + 20 * 3600)
+        parts.append(g)
+    orders = pd.concat([o] + parts).sort_values(["ts", "order_id"], kind="stable").reset_index(drop=True)
+    return Workload(wl.skus, wl.initial_stock, wl.deliveries, orders, wl.returns, wl.horizon)
+
+
 def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     rng = np.random.default_rng(seed)
     n = cfg.skus

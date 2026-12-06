@@ -229,6 +229,6 @@ Jede Phase endet mit lauffähigem Stand, Tests und kurzer Doku; wir passen den P
 - [x] Phase 2: begrenzte Packplätze, Gangstaus (Kapazität je Gang), Reserve-/Vorderlager mit Nachschub, Gefahrgut-Zone
 - [x] Phase 3: Batching (Cart-Volumen), Zonen-Dispatching, downstream_first, same_sku-Einlagerung, Replikationen + Konfidenzintervalle + gepaarte Vergleiche (`warehousesim sweep`)
 - [x] Phase 4: WMS-CSV-Import mit Bereinigungsbericht, Replay, Kalibrierung der Handlingzeiten, Validierung (KS, MAPE, Aufgabendauern), Entscheidungs-Replay Einlagerung, Fake-Real-Datensatz (`docs/real-data.md`)
-- [ ] Phase 5: Inspektion in der UI, Layout-Editor, Störungen
+- [x] Phase 5: Inspektion (Auftrag, Mitarbeiter-Gantt, Heatmaps), parametrischer Layout-Editor mit Vorschau, Störungen (Stapler-Ausfall, Abwesenheit, Nachfragespitze), Personal-Optimierer, schnellerer Event-Aufbau (Monat ≈ 3,6 s)
 
 Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).

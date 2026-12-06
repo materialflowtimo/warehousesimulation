@@ -39,19 +39,16 @@ def _run(cfg_json: str):
     return ev, wh.t_end
 
 
-def build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap=2, stations=3) -> Scenario:
+def build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap=2, stations=3,
+          aisles=10, positions=25, disr=None) -> Scenario:
     sc = Scenario(seed=seed, forklifts=forklifts, aisle_capacity=aisle_cap, pack_stations=stations)
     sc.workload.days, sc.workload.orders, sc.workload.skus = days, orders, skus
-    sc.workers = [
-        WorkerGroup(role="picker", count=pickers, skills=["pick", "return_check"], shift=(6, 14)),
-        WorkerGroup(role="picker", count=pickers, skills=["pick", "return_check"], shift=(14, 22)),
-        WorkerGroup(role="driver", count=drivers, skills=["putaway"], start="IN", shift=(6, 14)),
-        WorkerGroup(role="driver", count=drivers, skills=["putaway"], start="IN", shift=(14, 22)),
-        WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(6, 14)),
-        WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(14, 22)),
-    ]
+    sc.layout.aisles, sc.layout.positions = aisles, positions
+    sc = sc.with_staffing(pickers, drivers, packers)
     for k, v in strat.items():
         setattr(sc.strategies, k, v)
+    for k, v in (disr or {}).items():
+        setattr(sc.disruptions, k, v)
     return sc
 
 
@@ -68,6 +65,15 @@ with st.sidebar:
     forklifts = st.slider("Stapler (Geräte)", 1, 6, 3)
     aisle_cap = st.slider("Personen je Gang (0 = unbegrenzt)", 0, 4, 2)
     stations = st.slider("Packplätze", 1, 8, 3)
+    with st.expander("Layout"):
+        aisles = st.slider("Gänge", 4, 16, 10)
+        positions = st.slider("Positionen je Gang", 10, 40, 25)
+    with st.expander("Störungen"):
+        d_abs = st.slider("Abwesenheit je Mitarbeiter/Tag", 0.0, 0.5, 0.0, 0.05)
+        d_fk = st.slider("Stapler-Ausfall alle … h (0 = aus)", 0, 48, 0, 4)
+        d_day = st.number_input("Nachfragespitze an Tag (-1 = aus)", -1, 30, -1)
+        d_fac = st.slider("Spitzenfaktor", 1.0, 3.0, 1.0, 0.25)
+    disr = dict(absence_prob=d_abs, forklift_mtbf_h=float(d_fk), surge_day=int(d_day), surge_factor=d_fac)
     st.subheader("Strategien")
     strat = dict(
         putaway=st.selectbox("Einlagerung", list(REGISTRY["putaway"]), index=1),
@@ -79,12 +85,13 @@ with st.sidebar:
     if strat["release"] == "wave":
         strat["release"] = {"name": "wave", "interval_min": st.slider("Wellenintervall (min)", 10, 240, 60)}
 
-sc = build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap, stations)
+sc = build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap, stations, aisles, positions, disr)
 layout = _layout(sc.model_dump_json())
 ev, horizon = _run(sc.model_dump_json())
 K = kpis(ev, horizon)
 
-tab_kpi, tab_anim, tab_cmp, tab_real = st.tabs(["KPIs", "2D-Ansicht", "Strategievergleich", "Realdaten"])
+tab_kpi, tab_anim, tab_insp, tab_cmp, tab_lay, tab_real = st.tabs(
+    ["KPIs", "2D-Ansicht", "Inspektion", "Strategievergleich", "Layout", "Realdaten"])
 
 with tab_kpi:
     c = st.columns(5)
@@ -134,7 +141,7 @@ with tab_cmp:
         combos = list(itertools.product(pa, di, ro))
         for i, (p_, d_, r_) in enumerate(combos):
             s2 = build(days, orders, skus, seed, pickers, drivers, packers, forklifts,
-                       {**strat, "putaway": p_, "dispatching": d_, "routing": r_}, aisle_cap, stations)
+                       {**strat, "putaway": p_, "dispatching": d_, "routing": r_}, aisle_cap, stations, aisles, positions, disr)
             e2, h2 = _run(s2.model_dump_json())
             rows.append({"putaway": p_, "dispatching": d_, "routing": r_, **kpis(e2, h2)})
             prog.progress((i + 1) / len(combos))
@@ -147,6 +154,21 @@ with tab_cmp:
         df["variant"] = df.putaway + " / " + df.dispatching + " / " + df.routing
         st.plotly_chart(px.bar(df, x="variant", y="walked_km_total", title="Gelaufene Strecke (km)"),
                         width="stretch")
+
+with tab_cmp:
+    st.divider()
+    st.subheader("Mindest-Personal finden")
+    tgt = st.slider("Ziel-Termintreue", 0.80, 1.0, 0.98, 0.01)
+    if st.button("Personal-Suche starten"):
+        from warehousesim.experiments.optimize import min_staffing
+        prog2 = st.progress(0.0)
+        tab, best = min_staffing(sc, pickers=(1, 2, 3, 4), drivers=(1, 2), packers=(1, 2), seeds=(seed,), target_on_time=tgt,
+                                 progress=lambda f: prog2.progress(f))
+        if best is None:
+            st.warning("Kein Szenario im Suchraum erreicht das Ziel.")
+        else:
+            st.success(f"Kleinste passende Besetzung je Schicht (Kommissionierer/Fahrer/Packer): {best.staffing}")
+        st.dataframe(tab[["staffing", "heads", "feasible", "on_time_rate", "lead_time_h_mean", "lead_time_h_p95", "util_picker"]].round(3), width="stretch")
 
 with tab_real:
     st.caption("WMS-CSV-Ordner importieren, im Modell nachspielen und gegen die beobachteten Ergebnisse validieren "
@@ -176,3 +198,50 @@ with tab_real:
             v0 = v1
         d = v0.daily.melt("day", ["real_shipped", "sim_shipped"], var_name="Quelle", value_name="Aufträge")
         st.plotly_chart(px.line(d, x="day", y="Aufträge", color="Quelle", title="Versandte Aufträge je Tag"), width="stretch")
+
+with tab_insp:
+    from warehousesim.ui import inspect as ins
+    st.subheader("Auftrag")
+    shipped = ev[ev.event == "shipped"].order_id.dropna().unique()
+    if len(shipped):
+        oid = st.selectbox("Auftrag", list(shipped[:2000]), index=min(10, len(shipped) - 1))
+        l, r = st.columns([3, 2])
+        l.dataframe(ins.order_events(ev, oid), width="stretch", hide_index=True)
+        steps = ins.order_steps(ev, oid)
+        r.plotly_chart(px.bar(steps, x="Stunden", y="Stufe", orientation="h", title="Wo die Zeit bleibt"), width="stretch")
+    st.subheader("Mitarbeiter-Tag")
+    wid = sorted(ev[ev.event == "worker_defined"].worker)
+    c = st.columns(2)
+    w_sel = c[0].selectbox("Mitarbeiter", wid)
+    d_sel = c[1].number_input("Tag ", 0, days, min(1, days))
+    fig = ins.worker_gantt(ev, w_sel, int(d_sel))
+    if fig:
+        st.plotly_chart(fig, width="stretch")
+    else:
+        st.info("An diesem Tag keine Aufgaben.")
+    st.subheader("Engpässe")
+    l, r = st.columns(2)
+    l.plotly_chart(px.bar(ins.aisle_wait_by_aisle(ev, layout), title="Wartezeit am Gang-Eingang (h)"), width="stretch")
+    r.plotly_chart(ins.pick_heatmap(ev, layout), width="stretch")
+
+with tab_lay:
+    import plotly.graph_objects as go
+    from warehousesim.model.layout import Layout as _L
+    nd = layout.nodes_df()
+    sx, sy = [], []
+    for a, b in layout.graph.edges:
+        ia, ib = layout.index[a], layout.index[b]
+        sx += [layout.xy[ia, 0], layout.xy[ib, 0], None]
+        sy += [layout.xy[ia, 1], layout.xy[ib, 1], None]
+    fig = go.Figure([go.Scatter(x=sx, y=sy, mode="lines", line=dict(color="#bbb", width=1), hoverinfo="skip"),
+                     go.Scatter(x=nd.x, y=nd.y, mode="markers+text", text=[n if z not in ("storage", "crossaisle") else "" for n, z in zip(nd.name, nd.zone)],
+                                textposition="top center", marker=dict(size=6, color=["#257de0" if z == "storage" else "#e8710a" for z in nd.zone]),
+                                hovertext=nd.name)])
+    fig.update_layout(height=560, showlegend=False, yaxis=dict(autorange="reversed", scaleanchor="x"), margin=dict(l=0, r=0, t=10, b=0))
+    c = st.columns(4)
+    c[0].metric("Lagerplätze", f"{layout.n_slots:,}")
+    c[1].metric("Volumen", f"{layout.slot_vol.sum()/1000:,.0f} m³")
+    c[2].metric("Weg Eingang → Packen", f"{layout.dist(layout.IN, layout.PACK):.0f} m")
+    c[3].metric("Ø Weg Packen → Platz", f"{layout.D[layout.PACK, layout.slot_node].mean():.0f} m")
+    st.plotly_chart(fig, width="stretch")
+    st.caption("Gänge/Positionen in der Seitenleiste ändern; die Simulation läuft dann auf diesem Layout.")

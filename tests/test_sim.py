@@ -155,3 +155,29 @@ def test_replay_putaway_follows_decisions(tmp_path):
     st = ev[(ev.event == "stored") & ev["info"].isin(rec.index)]
     assert len(st) > 50
     assert (st.node.values == rec.loc[st["info"]].values).mean() > 0.9
+
+
+def test_disruptions():
+    base = small()
+    base.workload.orders = 600
+    ev0, _ = run(base)
+    sc = base.model_copy(deep=True)
+    sc.disruptions.absence_prob = 0.4
+    sc.disruptions.forklift_mtbf_h = 6
+    sc.disruptions.surge_day, sc.disruptions.surge_factor = 1, 2.0
+    ev1, _ = run(sc)
+    assert (ev1.event == "worker_absent").sum() > 0 and (ev1.event == "forklift_down").sum() > 0
+    assert (ev1.event == "order_arrived").sum() > (ev0.event == "order_arrived").sum()
+
+
+def test_min_staffing_and_inspect():
+    from warehousesim.experiments.optimize import min_staffing
+    from warehousesim.ui import inspect as ins
+    sc = small()
+    sc.workload.orders = 500
+    t, best = min_staffing(sc, pickers=(1, 3), drivers=(1,), packers=(1,), seeds=(1,), target_on_time=0.9)
+    assert best is not None and best.heads == 3 + 0 or best.heads >= 3
+    ev, wh = run(sc)
+    oid = ev[ev.event == "shipped"].order_id.iloc[0]
+    assert len(ins.order_events(ev, oid)) >= 5 and len(ins.order_steps(ev, oid)) >= 3
+    assert ins.pick_heatmap(ev, wh.layout) is not None
