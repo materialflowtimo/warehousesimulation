@@ -30,3 +30,27 @@ Es gibt zwei Ebenen:
    aktuelle Konfiguration ansehen, herunterladen oder per **„Speichern“** als neue Szenario-Datei ablegen.
 
 Reihenfolge: Datei → Regler → Erweitert-Überschreibungen.
+
+## Experiment-Plan (Excel / CSV / TXT)
+
+Eine Zeile = ein Run, eine Spalte = ein Parameter. Vorlage: `experiments/plan_template.xlsx` (mit Hilfe-Blatt) oder
+`.csv`; im Dashboard unter **„Experimente“** herunterladen und wieder hochladen.
+
+| Spalte | Bedeutung |
+|---|---|
+| `run` | Name des Runs |
+| `replications` / `seeds` | Wiederholungen (Seeds ab Basis-Seed) bzw. explizite Seeds `1,2,3` |
+| `base` | Szenario-Datei aus `scenarios/` als Ausgangspunkt (z. B. `quick`) |
+| `staffing` | Personal je Schicht `Kommissionierer/Fahrer/Packer`, z. B. `3/1/2` |
+| `strategies.putaway` usw. | Strategie, mit Parametern: `batch(max_orders=3, interval_min=20)` |
+| jeder andere Pfad | beliebiger Parameter aus `baseline.yaml`: `layout.aisles`, `workload.oversize_share`, `times.pick_base`, `forklifts`, `disruptions.surge_factor` … |
+
+Leere Zelle = Wert der Basis. Fehler (unbekannte Spalte/Strategie, falscher Wert) werden vor dem Start mit
+Zeilennummer gemeldet. Alle Runs laufen nacheinander; Ergebnis: Zusammenfassung (Mittel ± 95-%-KI bei Wiederholungen),
+Einzelläufe, Download als Excel/CSV.
+
+```bash
+python -m warehousesim experiments plan.xlsx --out runs/exp1            # nacheinander
+python -m warehousesim experiments plan.xlsx --out runs/exp1 --parallel 4
+python -m warehousesim experiments x --template                         # Vorlage erzeugen
+```

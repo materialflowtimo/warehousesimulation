@@ -63,6 +63,35 @@ def real_cmd(a):
         print(sc.times.model_dump_json(indent=1))
 
 
+def experiments_cmd(a):
+    import pandas as pd
+
+    from .experiments.plan import build_runs, execute, read_plan, results_xlsx, summarize_runs, template_files
+    if a.template:
+        csv, xlsx = template_files()
+        Path("plan_template.csv").write_text(csv)
+        Path("plan_template.xlsx").write_bytes(xlsx)
+        print("wrote plan_template.csv, plan_template.xlsx")
+        return
+    plan = read_plan(a.plan)
+    runs, errors = build_runs(plan, Scenario.from_yaml(a.base))
+    if errors:
+        print("Plan ungültig:\n  " + "\n  ".join(errors))
+        raise SystemExit(1)
+    print(f"{len(runs)} runs, {sum(len(r.seeds) for r in runs)} simulations")
+    df = execute(runs, progress=lambda f, m: print(f"[{f:4.0%}] {m}", flush=True), processes=a.parallel)
+    summ = summarize_runs(df, runs)
+    pd.set_option("display.width", 250, "display.max_columns", 40)
+    print(summ.round(3).to_string(index=False))
+    if a.out:
+        out = Path(a.out)
+        out.mkdir(parents=True, exist_ok=True)
+        df.to_csv(out / "einzellaeufe.csv", index=False)
+        summ.to_csv(out / "zusammenfassung.csv", index=False)
+        (out / "ergebnisse.xlsx").write_bytes(results_xlsx(plan, summ, df))
+        print("results in", out)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="warehousesim")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -74,6 +103,12 @@ def main():
     w = sub.add_parser("sweep", help="grid of settings x seeds, results with confidence intervals")
     w.add_argument("spec", help="YAML: base: <scenario.yaml>, grid: {dotted.path: [values]}, seeds: [..]")
     w.add_argument("--out", default=None)
+    ex = sub.add_parser("experiments", help="run an experiment plan (CSV/TXT/Excel), one row per run")
+    ex.add_argument("plan")
+    ex.add_argument("--base", default="scenarios/baseline.yaml")
+    ex.add_argument("--out", default=None)
+    ex.add_argument("--parallel", type=int, default=1, help="processes (default 1 = one run after another)")
+    ex.add_argument("--template", action="store_true", help="write plan_template.csv/.xlsx into the current folder")
     sub.add_parser("dump", help="print the default scenario as commented YAML")
     rl = sub.add_parser("real", help="import WMS CSVs, replay them in the model, validate (optionally calibrate)")
     rl.add_argument("folder")
@@ -82,6 +117,8 @@ def main():
     rl.add_argument("--staffing", default=None, help="pickers,drivers,packers per shift, e.g. 3,1,2")
     rl.add_argument("--release", default=None, help="release strategy name, e.g. batch")
     a = ap.parse_args()
+    if a.cmd == "experiments":
+        return experiments_cmd(a)
     if a.cmd == "dump":
         from .config import dump_yaml
         print(dump_yaml(Scenario()), end="")

@@ -110,8 +110,8 @@ layout = _layout(sc.model_dump_json())
 ev, horizon = _run(sc.model_dump_json())
 K = kpis(ev, horizon)
 
-tab_kpi, tab_anim, tab_insp, tab_cmp, tab_lay, tab_real = st.tabs(
-    ["KPIs", "2D-Ansicht", "Inspektion", "Strategievergleich", "Layout", "Realdaten"])
+tab_kpi, tab_anim, tab_insp, tab_cmp, tab_exp, tab_lay, tab_real = st.tabs(
+    ["KPIs", "2D-Ansicht", "Inspektion", "Strategievergleich", "Experimente", "Layout", "Realdaten"])
 
 with tab_kpi:
     c = st.columns(5)
@@ -264,3 +264,50 @@ with tab_lay:
     c[3].metric("Ø Weg Packen → Platz", f"{layout.D[layout.PACK, layout.slot_node].mean():.0f} m")
     st.plotly_chart(fig, width="stretch")
     st.caption("Gänge/Positionen in der Seitenleiste ändern; die Simulation läuft dann auf diesem Layout.")
+
+with tab_exp:
+    from warehousesim.experiments.plan import (build_runs, execute, read_plan, results_xlsx, summarize_runs,
+                                               template_files)
+    st.caption("Experiment-Plan hochladen (Excel, CSV oder TXT): eine Zeile = ein Run, eine Spalte = ein Parameter "
+               "(z. B. strategies.putaway, staffing, layout.aisles). Alle Runs laufen nacheinander. "
+               "Spalten: run, replications, seeds, base, staffing und beliebige Parameter-Pfade aus baseline.yaml.")
+    csv_t, xlsx_t = template_files()
+    c = st.columns(2)
+    c[0].download_button("Vorlage (CSV)", csv_t, "experiment_plan.csv")
+    c[1].download_button("Vorlage (Excel, mit Hilfe)", xlsx_t, "experiment_plan.xlsx")
+    use_side = st.checkbox("Einstellungen der Seitenleiste als Basis verwenden (sonst Datei-Standard)", True)
+    up = st.file_uploader("Experiment-Plan", type=["csv", "txt", "xlsx"])
+    if up is not None:
+        try:
+            plan = read_plan(up, up.name)
+            runs, errs = build_runs(plan, sc if use_side else base)
+        except Exception as e:
+            plan, runs, errs = None, [], [f"Datei nicht lesbar: {e}"]
+        if plan is not None:
+            st.dataframe(plan, width="stretch")
+        if errs:
+            st.error("Plan ungültig:\n\n" + "\n".join(f"- {x}" for x in errs))
+        elif runs:
+            n_sim = sum(len(r.seeds) for r in runs)
+            st.info(f"{len(runs)} Runs, {n_sim} Simulationen.")
+            if st.button("Experimente starten"):
+                bar = st.progress(0.0, "startet …")
+                df_ = execute(runs, progress=lambda f, m: bar.progress(min(f, 1.0), m))
+                summ_ = summarize_runs(df_, runs)
+                st.session_state["exp"] = dict(plan=plan, df=df_, summ=summ_)
+    exp = st.session_state.get("exp")
+    if exp:
+        st.subheader("Ergebnisse")
+        st.dataframe(exp["summ"].round(3), width="stretch")
+        metrics = [m for m in ["on_time_rate", "lead_time_h_mean", "lead_time_h_p95", "walked_km_total",
+                               "walked_km_picker", "walked_km_driver", "putaway_wait_min_mean",
+                               "aisle_wait_h_total", "util_picker", "util_driver", "util_packer"] if m in exp["summ"]]
+        m = st.selectbox("Kennzahl", metrics, key="exp_metric")
+        err = exp["summ"][m + "_ci"] if m + "_ci" in exp["summ"] and exp["summ"][m + "_ci"].notna().any() else None
+        st.plotly_chart(px.bar(exp["summ"], x="run", y=m, error_y=err, title=m + (" (Mittel ± 95 %-KI)" if err is not None else "")),
+                        width="stretch")
+        with st.expander("Einzelläufe"):
+            st.dataframe(exp["df"].round(3), width="stretch")
+        c = st.columns(2)
+        c[0].download_button("Ergebnisse (Excel)", results_xlsx(exp["plan"], exp["summ"], exp["df"]), "ergebnisse.xlsx")
+        c[1].download_button("Zusammenfassung (CSV)", exp["summ"].to_csv(index=False), "zusammenfassung.csv")

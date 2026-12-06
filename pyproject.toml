@@ -5,7 +5,7 @@ description = "Generic discrete-event warehouse simulation (SimPy)"
 requires-python = ">=3.11"
 dependencies = [
   "simpy>=4.1", "pydantic>=2", "pyyaml", "pandas", "numpy", "networkx",
-  "pyarrow", "plotly", "streamlit",
+  "pyarrow", "plotly", "streamlit", "scipy", "openpyxl",
 ]
 
 [project.optional-dependencies]
