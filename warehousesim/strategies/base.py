@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 REGISTRY: dict[str, dict[str, type]] = {
-    "putaway": {}, "dispatching": {}, "release": {}, "routing": {},
+    "putaway": {}, "dispatching": {}, "release": {}, "routing": {}, "replenishment": {},
 }
 
 
@@ -45,6 +45,11 @@ class ReleaseScheduler:
 
     def process(self, sim):  # optional SimPy generator
         return None
+
+
+class ReplenishmentPolicy:
+    def quantity(self, sim, sku) -> int:   # units to move reserve -> forward now (0 = nothing)
+        raise NotImplementedError
 
 
 class PickRouting:

@@ -26,7 +26,7 @@ class SyntheticConfig(BaseModel):
 
 @dataclass
 class Workload:
-    """skus: sku, unit_volume, abc | initial_stock: sku, qty |
+    """skus: sku, unit_volume, abc, hazmat | initial_stock: sku, qty |
     deliveries: delivery_id, ts, sku, qty (one row = one handling unit) |
     orders: order_id, ts, due_ts, sku, qty (one row = one line) |
     returns: return_id, ts, sku, qty"""
@@ -74,7 +74,8 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     per_day = demand / cfg.days
     rank = demand.rank(ascending=False, method="first")
     abc = np.where(rank <= 0.2 * n, "A", np.where(rank <= 0.5 * n, "B", "C"))
-    skus = pd.DataFrame({"sku": sku_ids, "unit_volume": uv, "abc": abc})
+    skus = pd.DataFrame({"sku": sku_ids, "unit_volume": uv, "abc": abc,
+                         "hazmat": np.random.default_rng(seed + 7).random(n) < 0.03})
 
     init = np.ceil(per_day * cfg.initial_cover_days).astype(int)
     init[demand.values == 0] = 0

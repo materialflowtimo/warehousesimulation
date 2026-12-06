@@ -25,8 +25,8 @@ class Replay:
             s, e = ts[ts.worker == w], te[te.worker == w]
             self.tasks[w] = (s.ts.to_numpy(), e.ts.to_numpy(), s["info"].to_numpy())
         # shelf fill per storage node: +volume on stock_init/stored, -volume on picked
-        d = ev[ev.event.isin(["stock_init", "stored", "picked"])].copy()
-        d["delta"] = np.where(d.event == "picked", -1.0, 1.0) * d.volume.astype(float)
+        d = ev[ev.event.isin(["stock_init", "stored", "replenished", "replen_out", "picked"])].copy()
+        d["delta"] = np.where(d.event.isin(["picked", "replen_out"]), -1.0, 1.0) * d.volume.astype(float)
         d["n"] = d.node.map(idx)
         self.fill_ev = {n: (g.ts.to_numpy(), g.delta.cumsum().to_numpy()) for n, g in d.groupby("n")}
         cap = np.zeros(len(layout.names))

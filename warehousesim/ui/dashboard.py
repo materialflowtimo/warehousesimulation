@@ -39,8 +39,8 @@ def _run(cfg_json: str):
     return ev, wh.t_end
 
 
-def build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat) -> Scenario:
-    sc = Scenario(seed=seed, forklifts=forklifts)
+def build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap=2, stations=3) -> Scenario:
+    sc = Scenario(seed=seed, forklifts=forklifts, aisle_capacity=aisle_cap, pack_stations=stations)
     sc.workload.days, sc.workload.orders, sc.workload.skus = days, orders, skus
     sc.workers = [
         WorkerGroup(role="picker", count=pickers, skills=["pick", "return_check"], shift=(6, 14)),
@@ -66,17 +66,20 @@ with st.sidebar:
     drivers = st.slider("Staplerfahrer", 1, 5, 1)
     packers = st.slider("Packer", 1, 8, 2)
     forklifts = st.slider("Stapler (Geräte)", 1, 6, 3)
+    aisle_cap = st.slider("Personen je Gang (0 = unbegrenzt)", 0, 4, 2)
+    stations = st.slider("Packplätze", 1, 8, 3)
     st.subheader("Strategien")
     strat = dict(
         putaway=st.selectbox("Einlagerung", list(REGISTRY["putaway"]), index=1),
         dispatching=st.selectbox("Dispatching", list(REGISTRY["dispatching"]), index=1),
         release=st.selectbox("Auftragsfreigabe", list(REGISTRY["release"])),
         routing=st.selectbox("Pick-Routing", list(REGISTRY["routing"]), index=1),
+        replenishment=st.selectbox("Nachschub", list(REGISTRY["replenishment"]), index=1),
     )
     if strat["release"] == "wave":
         strat["release"] = {"name": "wave", "interval_min": st.slider("Wellenintervall (min)", 10, 240, 60)}
 
-sc = build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat)
+sc = build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap, stations)
 layout = _layout(sc.model_dump_json())
 ev, horizon = _run(sc.model_dump_json())
 K = kpis(ev, horizon)
@@ -101,6 +104,11 @@ with tab_kpi:
     st.plotly_chart(px.line(q.reset_index(), x="bin", y=list(q.columns),
                             title="Offene Aufgaben (Warteschlangen)").update_xaxes(title="Sekunden"),
                     width="stretch")
+    c2 = st.columns(4)
+    c2[0].metric("Wartezeit in Gängen", f"{K['aisle_wait_h_total']:.1f} h")
+    c2[1].metric("Wartezeit Packplatz", f"{K['pack_wait_h_total']:.1f} h")
+    c2[2].metric("Nachschub-Aufgaben", K["replenishments"])
+    c2[3].metric("Einlager-Wartezeit Ø", f"{K['putaway_wait_min_mean']/60:.1f} h")
     st.dataframe(wt.round(3))
 
 with tab_anim:
@@ -126,7 +134,7 @@ with tab_cmp:
         combos = list(itertools.product(pa, di, ro))
         for i, (p_, d_, r_) in enumerate(combos):
             s2 = build(days, orders, skus, seed, pickers, drivers, packers, forklifts,
-                       {**strat, "putaway": p_, "dispatching": d_, "routing": r_})
+                       {**strat, "putaway": p_, "dispatching": d_, "routing": r_}, aisle_cap, stations)
             e2, h2 = _run(s2.model_dump_json())
             rows.append({"putaway": p_, "dispatching": d_, "routing": r_, **kpis(e2, h2)})
             prog.progress((i + 1) / len(combos))

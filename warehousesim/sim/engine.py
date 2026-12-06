@@ -37,6 +37,8 @@ class Worker:
     node: int
     shift: tuple[float, float] = (0.0, 24.0)
     busy: bool = False
+    aisle: int = -1
+    token: object = None
 
     def on_shift(self, now: float) -> bool:
         h = (now % DAY) / 3600
@@ -59,10 +61,20 @@ class Warehouse:
         self.dispatching = make("dispatching", st.dispatching)
         self.release = make("release", st.release)
         self.routing = make("routing", st.routing)
+        self.replen = make("replenishment", st.replenishment)
+        lay = self.layout
+        self.slot_reserve = lay.slot_reserve
+        self._hz = {True: lay.slot_hazmat, False: ~lay.slot_hazmat}
+        self.hazmat = dict(zip(wl.skus.sku, wl.skus.hazmat))
+        self.daily_demand = (wl.orders.groupby("sku").qty.sum() / max(1.0, wl.horizon / DAY)).to_dict()
+        self.replen_pending: set[str] = set()
+        self.pack_stations = simpy.Resource(self.env, sc.pack_stations)
+        self.aisles = ([simpy.Resource(self.env, sc.aisle_capacity) for _ in range(sc.layout.aisles)]
+                       if sc.aisle_capacity > 0 else None)
 
         self.docks = simpy.Resource(self.env, sc.docks)
         self.forklifts_free = sc.forklifts
-        self.tasks: dict[str, list[Task]] = {k: [] for k in ("pick", "putaway", "pack", "return_check")}
+        self.tasks: dict[str, list[Task]] = {k: [] for k in ("pick", "putaway", "replenish", "pack", "return_check")}
         self._ids = itertools.count(1)
         self._wake = self.env.event()
         self.staged: list[dict] = []
@@ -71,7 +83,8 @@ class Warehouse:
         for g in sc.workers:
             for _ in range(g.count):
                 n_role[g.role] = n_role.get(g.role, 0) + 1
-                self.workers.append(Worker(f"{g.role}{n_role[g.role]}", g.role, g.skills, g.speed,
+                skills = list(g.skills) + (["replenish"] if "putaway" in g.skills and "replenish" not in g.skills else [])
+                self.workers.append(Worker(f"{g.role}{n_role[g.role]}", g.role, skills, g.speed,
                                            self.layout.index[g.start], tuple(g.shift)))
         self.t_end = wl.horizon + sc.drain_days * DAY
 
@@ -95,6 +108,35 @@ class Warehouse:
         self._wake_dispatcher()
         return t
 
+    def hazmat_ok(self, sku):
+        return self._hz[bool(self.hazmat.get(sku, False))]
+
+    def tier_of(self, hu) -> str:
+        return hu.get("tier") or ("forward" if hu["volume"] <= self.sc.layout.reserve_above else "reserve")
+
+    def _leave(self, w: Worker):
+        if w.token is not None:
+            self.aisles[w.aisle].release(w.token)
+            w.token = None
+        w.aisle = -1
+
+    def _goto(self, w: Worker, dst: int, speed: float):
+        """Move to dst; entering a storage aisle needs one of its limited 'places' (congestion)."""
+        a = int(self.layout.aisle_of[dst])
+        if a != w.aisle:
+            self._leave(w)
+            if a >= 0:
+                if self.aisles is not None:
+                    t0 = self.env.now
+                    req = self.aisles[a].request()
+                    yield req
+                    w.token = req
+                    if self.env.now > t0:
+                        self.emit("aisle_wait", "worker", w.id, worker=w.id, node=self.layout.names[dst],
+                                  duration=self.env.now - t0)
+                w.aisle = a
+        yield from self._move(w, dst, speed)
+
     def _move(self, w: Worker, dst: int, speed: float):
         d = self.layout.dist(w.node, dst)
         if d > 0:
@@ -107,22 +149,30 @@ class Warehouse:
     # ------------------------------------------------------------------ setup
     def seed_inventory(self):
         rng = self.rng.get("init")
-        lay = self.layout
+        lay, fmax = self.layout, self.sc.layout.reserve_above
         for sku, qty in zip(self.wl.initial_stock.sku, self.wl.initial_stock.qty):
-            remaining = int(qty)
-            while remaining > 0:
-                q = min(remaining, max(1, int(self.sc.workload.max_hu_volume // self.uv[sku])))
-                vol = q * self.uv[sku]
-                idx = np.flatnonzero(self.inv.free >= vol)
+            uv = self.uv[sku]
+            fwd = min(int(qty), max(1, int(fmax // uv)))
+            parts, rem = [(fwd, "forward")], int(qty) - fwd
+            maxq = max(1, int(self.sc.workload.max_hu_volume // uv))
+            while rem > 0:
+                q = min(rem, maxq)
+                parts.append((q, "forward" if q * uv <= fmax else "reserve"))
+                rem -= q
+            for q, tier in parts:
+                vol = q * uv
+                ok = (self.inv.free >= vol) & self.hazmat_ok(sku)
+                idx = np.flatnonzero(ok & (self.slot_reserve == (tier == "reserve")))
                 if idx.size == 0:
-                    self.inv.overflow[sku] += remaining
-                    break
+                    idx = np.flatnonzero(ok)
+                if idx.size == 0:
+                    self.inv.overflow[sku] += q
+                    continue
                 slot = int(rng.choice(idx))
                 self.inv.claim_space(slot, vol)
                 self.inv.add(slot, sku, q)
                 self.log.emit(0.0, "stock_init", "slot", slot, node=lay.names[lay.slot_node[slot]],
                               sku=sku, qty=q, slot=slot, volume=vol)
-                remaining -= q
 
     def _arrival_events(self):
         ev = []
@@ -159,12 +209,29 @@ class Warehouse:
             if short:
                 self.emit("line_short", "order", o["id"], order_id=o["id"], sku=sku, qty=short)
             stops += [(slot, sku, q) for slot, q in got]
+            self._check_replen(sku)
         if not stops:
             self.emit("order_cancelled", "order", o["id"], order_id=o["id"], info="no stock")
             return
         self.emit("order_released", "order", o["id"], order_id=o["id"])
         self.add_task("pick", int(lay.slot_node[stops[0][0]]), due=o["due"],
                       order_id=o["id"], stops=stops, n_lines=len(o["lines"]))
+
+    def _check_replen(self, sku):
+        if sku in self.replen_pending:
+            return
+        qty = self.replen.quantity(self, sku)
+        if qty <= 0:
+            return
+        lay = self.layout
+        best = max(((q - self.inv.reserved[(s, sku)], s) for s, q in self.inv.sku_slots[sku].items()
+                    if lay.slot_reserve[s]), default=(0, None))
+        if best[1] is None or best[0] <= 0:
+            return
+        qty = min(qty, best[0])
+        self.inv.reserved[(best[1], sku)] += qty
+        self.replen_pending.add(sku)
+        self.add_task("replenish", int(lay.slot_node[best[1]]), sku=sku, qty=qty, slot=best[1])
 
     def _on_delivery(self, d):
         self.emit("delivery_arrived", "delivery", d["id"], qty=len(d["lines"]))
@@ -250,6 +317,7 @@ class Warehouse:
                       info=t.kind, duration=self.env.now - t0)
             if t.payload.get("forklift"):
                 self.forklifts_free += 1
+            self._leave(w)
             w.busy = False
             self._wake_dispatcher()
 
@@ -257,7 +325,7 @@ class Warehouse:
     def _do_putaway(self, w, t):
         hu, lay = t.payload, self.layout
         speed = self.sc.forklift_speed if hu.get("forklift") else w.speed
-        yield from self._move(w, hu["src"], speed)
+        yield from self._goto(w, hu["src"], speed)
         yield self.env.timeout(self._dur(self.times.putaway_pickup))
         slot = self.putaway.choose(self, hu)
         if slot is None:
@@ -267,7 +335,7 @@ class Warehouse:
             return
         self.inv.claim_space(slot, hu["volume"])
         node = int(lay.slot_node[slot])
-        yield from self._move(w, node, speed)
+        yield from self._goto(w, node, speed)
         yield self.env.timeout(self._dur(self.times.putaway_store))
         self.inv.add(slot, hu["sku"], hu["qty"])
         self.emit("stored", "slot", slot, worker=w.id, node=lay.names[node], sku=hu["sku"],
@@ -278,13 +346,13 @@ class Warehouse:
         stops = self.routing.order(self, w.node, t.payload["stops"])
         for slot, sku, qty in stops:
             node = int(lay.slot_node[slot])
-            yield from self._move(w, node, w.speed)
+            yield from self._goto(w, node, w.speed)
             yield self.env.timeout(self._dur(tm.pick_base + tm.pick_per_unit * qty))
             self.inv.remove(slot, sku, qty)
             self.emit("picked", "order", t.payload["order_id"], worker=w.id, node=lay.names[node],
                       order_id=t.payload["order_id"], sku=sku, qty=qty, slot=slot,
                       volume=qty * self.uv[sku])
-        yield from self._move(w, lay.PACK, w.speed)
+        yield from self._goto(w, lay.PACK, w.speed)
         yield self.env.timeout(self._dur(tm.pack_drop))
         self.emit("picked_order", "order", t.payload["order_id"], worker=w.id,
                   order_id=t.payload["order_id"])
@@ -292,15 +360,47 @@ class Warehouse:
                       n_lines=t.payload["n_lines"])
 
     def _do_pack(self, w, t):
-        yield from self._move(w, self.layout.PACK, w.speed)
-        yield self.env.timeout(self._dur(self.times.pack_base + self.times.pack_per_line * t.payload["n_lines"]))
+        yield from self._goto(w, self.layout.PACK, w.speed)
+        t0 = self.env.now
+        with self.pack_stations.request() as req:
+            yield req
+            if self.env.now > t0:
+                self.emit("pack_wait", "worker", w.id, worker=w.id, duration=self.env.now - t0)
+            yield self.env.timeout(self._dur(self.times.pack_base + self.times.pack_per_line * t.payload["n_lines"]))
         oid = t.payload["order_id"]
         self.emit("packed", "order", oid, worker=w.id, order_id=oid)
         self.staged.append({"order_id": oid, "due": t.due})
 
+    def _do_replenish(self, w, t):
+        p, lay = t.payload, self.layout
+        sku, qty, src = p["sku"], p["qty"], p["slot"]
+        try:
+            vol = qty * self.uv[sku]
+            yield from self._goto(w, int(lay.slot_node[src]), w.speed)
+            yield self.env.timeout(self._dur(self.times.putaway_pickup))
+            self.inv.remove(src, sku, qty)
+            self.emit("replen_out", "slot", src, worker=w.id, node=lay.names[int(lay.slot_node[src])], sku=sku,
+                      qty=qty, slot=src, volume=vol)
+            hu = dict(sku=sku, qty=qty, volume=vol, src=int(lay.slot_node[src]), tier="forward", strict=True)
+            slot = self.putaway.choose(self, hu)
+            if slot is None:                      # nowhere to go: put it back
+                self.inv.claim_space(src, vol)
+                self.inv.add(src, sku, qty)
+                self.emit("replenish_blocked", "slot", src, worker=w.id, sku=sku, qty=qty)
+                return
+            self.inv.claim_space(slot, vol)
+            node = int(lay.slot_node[slot])
+            yield from self._goto(w, node, w.speed)
+            yield self.env.timeout(self._dur(self.times.putaway_store))
+            self.inv.add(slot, sku, qty)
+            self.emit("replenished", "slot", slot, worker=w.id, node=lay.names[node], sku=sku, qty=qty,
+                      slot=slot, volume=vol, info=f"from {src}")
+        finally:
+            self.replen_pending.discard(sku)
+
     def _do_return_check(self, w, t):
         p = t.payload
-        yield from self._move(w, self.layout.RET, w.speed)
+        yield from self._goto(w, self.layout.RET, w.speed)
         yield self.env.timeout(self._dur(self.times.return_inspect))
         if self.rng.get("returns").random() < self.sc.return_restock_prob:
             self.emit("return_restocked", "return", p["return_id"], worker=w.id, sku=p["sku"], qty=p["qty"])

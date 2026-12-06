@@ -57,3 +57,39 @@ def test_every_strategy_runs(cat, names):
         spec = {"name": n, "interval_min": 30} if n == "wave" else n
         ev, wh = run(small(**{cat: spec}))
         assert kpis(ev, wh.t_end)["orders_shipped"] > 250
+
+
+def test_hazmat_only_in_hazmat_aisles():
+    ev, wh = run(small())
+    lay, hz = wh.layout, wh.hazmat
+    assert any(hz.values())
+    for sku, d in wh.inv.sku_slots.items():
+        for slot in d:
+            assert bool(lay.slot_hazmat[slot]) == bool(hz[sku])
+
+
+def test_replenishment_moves_reserve_to_forward():
+    ev, wh = run(small())
+    assert (ev.event == "replenished").sum() > 0
+    sc = small(replenishment="none")
+    ev0, _ = run(sc)
+    assert (ev0.event == "replenished").sum() == 0
+
+
+def test_aisle_capacity_creates_waiting():
+    sc = small()
+    sc.aisle_capacity = 1
+    sc.workload.orders = 1200
+    ev1, _ = run(sc)
+    sc.aisle_capacity = 0
+    ev0, _ = run(sc)
+    assert (ev1.event == "aisle_wait").sum() > 0
+    assert (ev0.event == "aisle_wait").sum() == 0
+
+
+def test_pack_stations_limit():
+    sc = small()
+    sc.pack_stations = 1
+    sc.workload.orders = 1200
+    ev, _ = run(sc)
+    assert (ev.event == "pack_wait").sum() > 0

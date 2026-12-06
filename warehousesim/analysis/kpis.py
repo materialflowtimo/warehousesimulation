@@ -45,6 +45,10 @@ def kpis(ev: pd.DataFrame, horizon: float) -> dict:
         "lines_short": int((ev.event == "line_short").sum()),
         "putaway_blocked": int((ev.event == "putaway_blocked").sum()),
         "walked_km_total": float(wt.walked_km.sum()),
+        "aisle_wait_h_total": float(ev[ev.event == "aisle_wait"].duration.sum() / 3600),
+        "pack_wait_h_total": float(ev[ev.event == "pack_wait"].duration.sum() / 3600),
+        "replenishments": int((ev.event == "replenished").sum()),
+        "replenish_blocked": int((ev.event == "replenish_blocked").sum()),
     }
     for role, g in wt.groupby("role"):
         k[f"util_{role}"] = float(g.utilization.mean())
