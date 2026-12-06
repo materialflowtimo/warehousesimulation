@@ -47,6 +47,7 @@ def kpis(ev: pd.DataFrame, horizon: float) -> dict:
         "walked_km_total": float(wt.walked_km.sum()),
         "aisle_wait_h_total": float(ev[ev.event == "aisle_wait"].duration.sum() / 3600),
         "pack_wait_h_total": float(ev[ev.event == "pack_wait"].duration.sum() / 3600),
+        "oversize_picks": int(((ev.event == "task_end") & (ev["info"] == "pick_oversize")).sum()),
         "replenishments": int((ev.event == "replenished").sum()),
         "replenish_blocked": int((ev.event == "replenish_blocked").sum()),
     }

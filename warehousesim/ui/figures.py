@@ -7,8 +7,10 @@ from ..model.layout import Layout
 from .replay import Replay
 
 STATE_COLOR = {"idle": "#9aa0a6", "pick": "#1a73e8", "putaway": "#e8710a", "pack": "#188038",
-               "return_check": "#a142f4"}
-ZONE_COLOR = {"inbound": "#e8710a", "packing": "#188038", "outbound": "#d93025", "returns": "#a142f4"}
+               "return_check": "#a142f4",
+               "pick_oversize": "#d93025", "replenish": "#f2a600"}
+ZONE_COLOR = {"inbound": "#e8710a", "packing": "#188038", "outbound": "#d93025", "returns": "#a142f4",
+              "oversize": "#795548"}
 
 
 def _base_traces(lay: Layout):

@@ -17,6 +17,12 @@ class LayoutConfig(BaseModel):
     position_spacing: float = 2.5    # m between nodes along an aisle
     slot_types: dict[str, float] = {"S": 100.0, "M": 400.0, "L": 1600.0}   # volume in litres
     slots_per_node: dict[str, int] = {"S": 20, "M": 14, "L": 6}            # 40 per node
+    slot_dims: dict[str, tuple[float, float, float]] = {      # cm, usable size of one slot
+        "S": (60, 40, 40), "M": (100, 60, 66), "L": (120, 80, 160)}
+    oversize_nodes: int = 8          # floor-storage area for oversize goods (0 = none)
+    oversize_places_per_node: int = 6
+    oversize_volume: float = 24000.0  # litres per floor place
+    oversize_dims: tuple[float, float, float] = (400, 200, 300)
     reserve_above: float = 400.0     # slots bigger than this are 'reserve' (pallet) slots, rest 'forward' (pick)
     hazmat_aisles: int = 1           # last N aisles are hazmat-only
 
@@ -64,6 +70,10 @@ class Layout:
                 edge(prev, name)
             prev = name
 
+        for i in range(cfg.oversize_nodes):                    # oversize area right of the returns dock
+            add(f"OV{i}", width + 10.0 + 6.0 * i, -16.0, "oversize")
+            edge("RET" if i == 0 else f"OV{i-1}", f"OV{i}")
+
         self.graph = g
         self.names: list[str] = list(g.nodes)
         self.index = {n: i for i, n in enumerate(self.names)}
@@ -77,14 +87,23 @@ class Layout:
         self.aisle_of = np.array([meta[nm]["aisle"] for nm in self.names])
         self.pos_of = np.array([meta[nm]["pos"] for nm in self.names])
 
-        node_i, vol, typ = [], [], []
+        node_i, vol, typ, dims = [], [], [], []
         for nm in self.names:
             if meta[nm]["zone"] != "storage":
                 continue
             for t, cnt in cfg.slots_per_node.items():
                 node_i += [self.index[nm]] * cnt
                 vol += [cfg.slot_types[t]] * cnt
+                dims += [sorted(cfg.slot_dims[t], reverse=True)] * cnt
                 typ += [t] * cnt
+        for nm in self.names:
+            if meta[nm]["zone"] == "oversize":
+                node_i += [self.index[nm]] * cfg.oversize_places_per_node
+                vol += [cfg.oversize_volume] * cfg.oversize_places_per_node
+                typ += ["O"] * cfg.oversize_places_per_node
+                dims += [sorted(cfg.oversize_dims, reverse=True)] * cfg.oversize_places_per_node
+        self.slot_dims = np.array(dims, dtype=float)
+        self.slot_oversize = np.array(typ) == "O"
         self.slot_node = np.array(node_i, dtype=int)
         self.slot_vol = np.array(vol, dtype=float)
         self.slot_type = np.array(typ)

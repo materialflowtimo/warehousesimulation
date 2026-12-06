@@ -25,7 +25,8 @@ DEFAULT_COLS = {
     "orders": dict(order_id="order_id", ts="created_at", due_ts="promised_ship_at", sku="sku", qty="qty"),
     "deliveries": dict(delivery_id="delivery_id", ts="arrived_at", sku="sku", qty="qty"),
     "returns": dict(return_id="return_id", ts="received_at", sku="sku", qty="qty"),
-    "skus": dict(sku="sku", unit_volume="unit_volume_l", hazmat="hazmat"),
+    "skus": dict(sku="sku", unit_volume="unit_volume_l", hazmat="hazmat", length_cm="length_cm",
+                 width_cm="width_cm", height_cm="height_cm", oversize="oversize"),
     "stock": dict(sku="sku", qty="qty"),
     "shipments": dict(order_id="order_id", shipped="shipped_at"),
     "tasks": dict(kind="task_type", worker="worker", start="started_at", end="finished_at"),
@@ -34,6 +35,8 @@ DEFAULT_COLS = {
 FILES = dict(orders="orders.csv", deliveries="receipts.csv", returns="returns.csv", skus="articles.csv",
              stock="stock.csv", shipments="shipments.csv", tasks="tasks.csv", putaways="putaways.csv")
 REQUIRED = {"orders", "deliveries", "returns", "skus"}
+OPTIONAL_COLS = {"skus": {"hazmat", "length_cm", "width_cm", "height_cm", "oversize"}, "orders": {"due_ts"}}
+OVERSIZE_MIN_LENGTH_CM = 150.0     # default rule if articles.csv has dimensions but no oversize flag
 
 
 @dataclass
@@ -64,8 +67,7 @@ def _read(folder: Path, table: str, mapping: dict | None, rep: ImportReport) -> 
         return None
     cols = {**DEFAULT_COLS[table], **((mapping or {}).get(table) or {})}
     df = pd.read_csv(path)
-    missing = [v for k, v in cols.items() if v not in df.columns and not (table == "skus" and k == "hazmat")
-               and not (table == "orders" and k == "due_ts")]
+    missing = [v for k, v in cols.items() if v not in df.columns and k not in OPTIONAL_COLS.get(table, ())]
     if missing:
         raise ValueError(f"{path.name}: missing columns {missing} (have {list(df.columns)})")
     df = df.rename(columns={v: k for k, v in cols.items()})
@@ -92,6 +94,19 @@ def import_wms(folder, mapping: dict | None = None, tz: str | None = None, cutof
     if "hazmat" not in sk:
         sk["hazmat"] = False
     sk["hazmat"] = sk["hazmat"].fillna(False).astype(bool)
+    dims = ["length_cm", "width_cm", "height_cm"]
+    if all(c in sk for c in dims):
+        if "oversize" not in sk:
+            sk["oversize"] = sk[dims].max(axis=1) >= OVERSIZE_MIN_LENGTH_CM
+            rep.warn(f"articles: no oversize flag -> longest side >= {OVERSIZE_MIN_LENGTH_CM:.0f} cm counts as oversize")
+    else:
+        for c in dims:
+            sk[c] = np.cbrt(sk.unit_volume * 1000)
+        if "oversize" not in sk:
+            sk["oversize"] = False
+        rep.warn("articles: no dimensions -> assuming cubes of the given volume, no oversize goods")
+    sk["oversize"] = sk["oversize"].fillna(False).astype(bool)
+    sk.loc[sk.oversize, "hazmat"] = False
     bad = ~(sk.unit_volume > 0)
     if bad.any():
         rep.warn(f"{int(bad.sum())} articles without valid volume -> median used")
@@ -148,7 +163,7 @@ def import_wms(folder, mapping: dict | None = None, tz: str | None = None, cutof
         tk = tk.dropna(subset=["start", "end"])
         tk["dur"] = tk.end - tk.start
         tasks = tk[tk.dur >= 0]
-    wl = Workload(sk[["sku", "unit_volume", "abc", "hazmat"]].reset_index(drop=True),
+    wl = Workload(sk[["sku", "unit_volume", "abc", "hazmat", *dims, "oversize"]].reset_index(drop=True),
                   stock[stock.sku.isin(known) & (stock.qty > 0)].reset_index(drop=True),
                   deliveries.reset_index(drop=True), orders.reset_index(drop=True),
                   returns.reset_index(drop=True), horizon)
@@ -178,7 +193,8 @@ def export_wms(ev: pd.DataFrame, wl: Workload, folder, origin="2026-03-02") -> N
     r = wl.returns.copy()
     r["received_at"] = ts(r.ts)
     r[["return_id", "received_at", "sku", "qty"]].to_csv(f / "returns.csv", index=False)
-    wl.skus.rename(columns={"unit_volume": "unit_volume_l"})[["sku", "unit_volume_l", "hazmat"]].to_csv(
+    wl.skus.rename(columns={"unit_volume": "unit_volume_l"})[
+        ["sku", "unit_volume_l", "hazmat", "length_cm", "width_cm", "height_cm", "oversize"]].to_csv(
         f / "articles.csv", index=False)
     wl.initial_stock.to_csv(f / "stock.csv", index=False)
     sh = ev[ev.event == "shipped"]

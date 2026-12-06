@@ -233,4 +233,6 @@ Jede Phase endet mit lauffähigem Stand, Tests und kurzer Doku; wir passen den P
 
 Einlagerstrategien: random, nearest, same_sku, abc (A nah am Packplatz), full_turnover (Einzelrang je Artikel, statisch mit Vorwissen), full_turnover_dynamic (Rang nur aus bisherigen Picks), replay.
 
+Artikelgrößen: je Artikel Länge/Breite/Höhe (Volumen daraus abgeleitet); Lagerplätze haben Maße (S/M/L), ein Artikel darf nur dort liegen, wo er maßlich passt. Übergroße Artikel (ca. 3 %) lagern nur im eigenen Übergrößen-Bereich (Bodenplätze), werden per Stapler gepickt (Aufgabe `pick_oversize`) und mit dem Rest des Auftrags am Packplatz zusammengeführt.
+
 Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).

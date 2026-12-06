@@ -19,7 +19,7 @@ def small(**kw) -> Scenario:
 
 def test_layout_connected_and_sized():
     lay = Layout(LayoutConfig())
-    assert lay.n_slots == 10_000
+    assert lay.n_slots == 10_000 + 48 and lay.slot_oversize.sum() == 48    # shelves + oversize floor places
     assert np.isfinite(lay.D).all()
     assert lay.dist(lay.IN, lay.PACK) > 0
     p = lay.path(lay.IN, lay.RET)
@@ -193,3 +193,19 @@ def test_full_turnover_ranks_fast_movers_closer():
     pct = st.sku.map(wh.static_pct)
     assert len(st) > 30 and np.corrcoef(pct, d)[0, 1] > 0.3     # slower movers end up farther away
     assert 0.0 <= min(wh.static_pct.values()) and max(wh.static_pct.values()) <= 1.0
+
+
+def test_oversize_zone_and_dimension_fit():
+    ev, wh = run(small())
+    lay = wh.layout
+    assert any(wh.oversize.values())
+    for sku, d in wh.inv.sku_slots.items():
+        for slot in d:
+            assert bool(lay.slot_oversize[slot]) == bool(wh.oversize[sku])            # oversize only in oversize area
+            u = wh.udims[sku]
+            assert all(u[i] <= lay.slot_dims[slot, i] + 1e-6 for i in range(3))     # unit fits the slot
+    assert ((ev.event == "task_end") & (ev["info"] == "pick_oversize")).sum() > 0
+    # orders with oversize lines are still shipped (both parts must reach packing)
+    big = ev[(ev.event == "picked") & (ev["info"] == "oversize")].order_id.unique()
+    shipped = set(ev[ev.event == "shipped"].order_id)
+    assert len(big) > 0 and sum(o in shipped for o in big) >= 0.9 * len(big)

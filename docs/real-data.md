@@ -8,7 +8,7 @@
 | `orders.csv` | order_id, created_at, promised_ship_at, sku, qty (eine Zeile je Position) | ja (promised_ship_at optional, sonst Cut-off-Regel) |
 | `receipts.csv` | delivery_id, arrived_at, sku, qty (eine Zeile je Ladeeinheit) | ja |
 | `returns.csv` | return_id, received_at, sku, qty | ja |
-| `articles.csv` | sku, unit_volume_l [, hazmat] | ja |
+| `articles.csv` | sku, unit_volume_l [, hazmat, length_cm, width_cm, height_cm, oversize] (ohne Maße: Würfel; ohne Flag: längste Seite >= 150 cm = übergroß) | ja |
 | `stock.csv` | sku, qty (Anfangsbestand) | nein |
 | `shipments.csv` | order_id, shipped_at (beobachteter Versand) | für Validierung |
 | `tasks.csv` | task_type (pick/putaway/pack/return_check/replenish), worker, started_at, finished_at | für Kalibrierung |

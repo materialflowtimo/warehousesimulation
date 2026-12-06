@@ -31,7 +31,7 @@ class EarliestDueDate(DispatchingRule):
 class DownstreamFirst(DispatchingRule):
     """Serve tasks closer to shipping first (pack > pick > return > putaway > replenish), then nearest.
     Keeps work-in-process low."""
-    ORDER = {"pack": 0, "pick": 1, "return_check": 2, "putaway": 3, "replenish": 4}
+    ORDER = {"pack": 0, "pick": 1, "pick_oversize": 1, "return_check": 2, "putaway": 3, "replenish": 4}
 
     def select(self, sim, worker, tasks):
         D = sim.layout.D
