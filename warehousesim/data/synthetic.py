@@ -6,12 +6,13 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 DAY = 86400.0
 
 
 class SyntheticConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     days: int = 30
     orders: int = 10_000
     skus: int = 2000

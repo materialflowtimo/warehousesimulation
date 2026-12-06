@@ -11,7 +11,8 @@ from warehousesim.analysis.kpis import kpis, order_table, queue_series, worker_t
 from warehousesim.api import run
 from warehousesim.data.synthetic import DAY, generate
 from warehousesim.model.layout import Layout
-from warehousesim.scenarios import Scenario, WorkerGroup
+from warehousesim.config import SCENARIO_DIR, apply_overrides, crew_from, dump_yaml, list_scenarios, save_scenario
+from warehousesim.scenarios import Scenario
 from warehousesim.strategies import REGISTRY
 from warehousesim.ui.figures import warehouse_figure
 from warehousesim.ui.replay import Replay
@@ -39,53 +40,72 @@ def _run(cfg_json: str):
     return ev, wh.t_end
 
 
-def build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap=2, stations=3,
-          aisles=10, positions=25, disr=None) -> Scenario:
-    sc = Scenario(seed=seed, forklifts=forklifts, aisle_capacity=aisle_cap, pack_stations=stations)
-    sc.workload.days, sc.workload.orders, sc.workload.skus = days, orders, skus
-    sc.layout.aisles, sc.layout.positions = aisles, positions
-    sc = sc.with_staffing(pickers, drivers, packers)
-    for k, v in strat.items():
-        setattr(sc.strategies, k, v)
-    for k, v in (disr or {}).items():
-        setattr(sc.disruptions, k, v)
-    return sc
+def _name_of(spec) -> str:
+    return spec if isinstance(spec, str) else spec["name"]
 
 
 with st.sidebar:
     st.header("Szenario")
-    days = st.slider("Tage", 3, 30, 7)
-    orders = st.slider("Aufträge gesamt", 500, 10_000, 2000, step=500)
-    skus = st.slider("Artikel (SKUs)", 200, 4000, 2000, step=200)
-    seed = st.number_input("Seed", 1, 9999, 1)
+    files = list_scenarios()
+    name = st.selectbox("Szenario-Datei (Standardwerte)", files, index=files.index("baseline") if "baseline" in files else 0)
+    base = Scenario.from_yaml(SCENARIO_DIR / f"{name}.yaml")
+    sc = base.model_copy(deep=True)
+    k = lambda x: f"{x}@{name}"  # noqa: E731  widget keys per file -> switching file resets the controls
+    st.caption("Regler starten mit den Werten der Datei. Alles Weitere unter 'Erweitert'.")
+    sc.workload.days = st.slider("Tage", 1, max(60, base.workload.days), base.workload.days, key=k("days"))
+    sc.workload.orders = st.slider("Aufträge gesamt", 100, max(20_000, base.workload.orders), base.workload.orders,
+                                   step=100, key=k("orders"))
+    sc.workload.skus = st.slider("Artikel (SKUs)", 100, max(6000, base.workload.skus), base.workload.skus, step=100,
+                                 key=k("skus"))
+    sc.seed = int(st.number_input("Seed", 1, 99999, base.seed, key=k("seed")))
     st.subheader("Personal je Schicht (Früh/Spät)")
-    pickers = st.slider("Kommissionierer", 1, 10, 3)
-    drivers = st.slider("Staplerfahrer", 1, 5, 1)
-    packers = st.slider("Packer", 1, 8, 2)
-    forklifts = st.slider("Stapler (Geräte)", 1, 6, 3)
-    aisle_cap = st.slider("Personen je Gang (0 = unbegrenzt)", 0, 4, 2)
-    stations = st.slider("Packplätze", 1, 8, 3)
+    p0, d0, k0 = crew_from(base)
+    pickers = st.slider("Kommissionierer", 1, max(10, p0), max(1, p0), key=k("pickers"))
+    drivers = st.slider("Staplerfahrer", 1, max(5, d0), max(1, d0), key=k("drivers"))
+    packers = st.slider("Packer", 1, max(8, k0), max(1, k0), key=k("packers"))
+    if (pickers, drivers, packers) != (max(1, p0), max(1, d0), max(1, k0)):     # only replace the crews if changed
+        sc = sc.with_staffing(pickers, drivers, packers)
+    sc.forklifts = st.slider("Stapler (Geräte)", 1, max(6, base.forklifts), base.forklifts, key=k("forklifts"))
+    sc.aisle_capacity = st.slider("Personen je Gang (0 = unbegrenzt)", 0, max(4, base.aisle_capacity),
+                                  base.aisle_capacity, key=k("aislecap"))
+    sc.pack_stations = st.slider("Packplätze", 1, max(8, base.pack_stations), base.pack_stations, key=k("stations"))
     with st.expander("Layout"):
-        aisles = st.slider("Gänge", 4, 16, 10)
-        positions = st.slider("Positionen je Gang", 10, 40, 25)
+        sc.layout.aisles = st.slider("Gänge", 4, max(16, base.layout.aisles), base.layout.aisles, key=k("aisles"))
+        sc.layout.positions = st.slider("Positionen je Gang", 10, max(40, base.layout.positions),
+                                        base.layout.positions, key=k("positions"))
+    d0_ = base.disruptions
     with st.expander("Störungen"):
-        d_abs = st.slider("Abwesenheit je Mitarbeiter/Tag", 0.0, 0.5, 0.0, 0.05)
-        d_fk = st.slider("Stapler-Ausfall alle … h (0 = aus)", 0, 48, 0, 4)
-        d_day = st.number_input("Nachfragespitze an Tag (-1 = aus)", -1, 30, -1)
-        d_fac = st.slider("Spitzenfaktor", 1.0, 3.0, 1.0, 0.25)
-    disr = dict(absence_prob=d_abs, forklift_mtbf_h=float(d_fk), surge_day=int(d_day), surge_factor=d_fac)
+        sc.disruptions.absence_prob = st.slider("Abwesenheit je Mitarbeiter/Tag", 0.0, 0.5, float(d0_.absence_prob), 0.05, key=k("abs"))
+        sc.disruptions.forklift_mtbf_h = float(st.slider("Stapler-Ausfall alle … h (0 = aus)", 0, 48, int(d0_.forklift_mtbf_h), 4, key=k("fk")))
+        sc.disruptions.surge_day = int(st.number_input("Nachfragespitze an Tag (-1 = aus)", -1, 60, int(d0_.surge_day), key=k("sday")))
+        sc.disruptions.surge_factor = st.slider("Spitzenfaktor", 1.0, 3.0, float(d0_.surge_factor), 0.25, key=k("sfac"))
     st.subheader("Strategien")
-    strat = dict(
-        putaway=st.selectbox("Einlagerung", list(REGISTRY["putaway"]), index=1),
-        dispatching=st.selectbox("Dispatching", list(REGISTRY["dispatching"]), index=1),
-        release=st.selectbox("Auftragsfreigabe", list(REGISTRY["release"])),
-        routing=st.selectbox("Pick-Routing", list(REGISTRY["routing"]), index=1),
-        replenishment=st.selectbox("Nachschub", list(REGISTRY["replenishment"]), index=1),
-    )
-    if strat["release"] == "wave":
-        strat["release"] = {"name": "wave", "interval_min": st.slider("Wellenintervall (min)", 10, 240, 60)}
+    for cat, label in [("putaway", "Einlagerung"), ("dispatching", "Dispatching"), ("release", "Auftragsfreigabe"),
+                       ("routing", "Pick-Routing"), ("replenishment", "Nachschub")]:
+        cur = getattr(base.strategies, cat)
+        opts = [n for n in REGISTRY[cat] if n != "replay" or _name_of(cur) == "replay"]
+        pick = st.selectbox(label, opts, index=opts.index(_name_of(cur)) if _name_of(cur) in opts else 0, key=k(cat))
+        if pick != _name_of(cur):                        # keep file parameters (e.g. batch size) unless changed
+            setattr(sc.strategies, cat, pick)
+    if _name_of(sc.strategies.release) == "wave":
+        iv = sc.strategies.release.get("interval_min", 60) if isinstance(sc.strategies.release, dict) else 60
+        sc.strategies.release = {"name": "wave", "interval_min": st.slider("Wellenintervall (min)", 10, 240, int(iv), key=k("wave"))}
+    with st.expander("Erweitert (YAML)"):
+        st.caption("Beliebige Parameter überschreiben – nur die Schlüssel, die du ändern willst. Namen und "
+                   "Standardwerte: siehe unten oder scenarios/baseline.yaml.")
+        over = st.text_area("Überschreibungen", "", height=170, key=k("over"),
+                            placeholder="layout:\n  oversize_nodes: 12\nworkload:\n  oversize_share: 0.05\ntimes:\n  pick_base: 25")
+        try:
+            sc = apply_overrides(sc, over)
+        except Exception as e:                           # bad YAML / unknown key / wrong type
+            st.error(f"Überschreibung ungültig – wird ignoriert:\n{e}")
+        st.code(dump_yaml(sc), "yaml")
+        st.download_button("Als YAML herunterladen", dump_yaml(sc), file_name=f"{sc.name}.yaml")
+        save_as = st.text_input("Als Szenario-Datei speichern unter", "", key=k("saveas"), placeholder="mein_szenario")
+        if st.button("Speichern") and save_as.strip():
+            st.success(f"Gespeichert: {save_scenario(sc, save_as)}")
 
-sc = build(days, orders, skus, seed, pickers, drivers, packers, forklifts, strat, aisle_cap, stations, aisles, positions, disr)
+days = sc.workload.days
 layout = _layout(sc.model_dump_json())
 ev, horizon = _run(sc.model_dump_json())
 K = kpis(ev, horizon)
@@ -140,8 +160,8 @@ with tab_cmp:
         rows, prog = [], st.progress(0.0)
         combos = list(itertools.product(pa, di, ro))
         for i, (p_, d_, r_) in enumerate(combos):
-            s2 = build(days, orders, skus, seed, pickers, drivers, packers, forklifts,
-                       {**strat, "putaway": p_, "dispatching": d_, "routing": r_}, aisle_cap, stations, aisles, positions, disr)
+            s2 = sc.model_copy(deep=True)
+            s2.strategies.putaway, s2.strategies.dispatching, s2.strategies.routing = p_, d_, r_
             e2, h2 = _run(s2.model_dump_json())
             rows.append({"putaway": p_, "dispatching": d_, "routing": r_, **kpis(e2, h2)})
             prog.progress((i + 1) / len(combos))
@@ -162,7 +182,7 @@ with tab_cmp:
     if st.button("Personal-Suche starten"):
         from warehousesim.experiments.optimize import min_staffing
         prog2 = st.progress(0.0)
-        tab, best = min_staffing(sc, pickers=(1, 2, 3, 4), drivers=(1, 2), packers=(1, 2), seeds=(seed,), target_on_time=tgt,
+        tab, best = min_staffing(sc, pickers=(1, 2, 3, 4), drivers=(1, 2), packers=(1, 2), seeds=(sc.seed,), target_on_time=tgt,
                                  progress=lambda f: prog2.progress(f))
         if best is None:
             st.warning("Kein Szenario im Suchraum erreicht das Ziel.")
@@ -183,7 +203,7 @@ with tab_real:
         from warehousesim.data.wms import import_wms, scenario_for
         wl, real, rep = import_wms(folder)
         st.text(str(rep))
-        scr = scenario_for(wl, Scenario().with_staffing(pickers, drivers, packers))
+        scr = scenario_for(wl, sc)
         scr.strategies.release = rel
         ev0, _ = run(scr, wl)
         v0 = validate(real, ev0)
@@ -226,7 +246,6 @@ with tab_insp:
 
 with tab_lay:
     import plotly.graph_objects as go
-    from warehousesim.model.layout import Layout as _L
     nd = layout.nodes_df()
     sx, sy = [], []
     for a, b in layout.graph.edges:

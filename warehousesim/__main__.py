@@ -74,6 +74,7 @@ def main():
     w = sub.add_parser("sweep", help="grid of settings x seeds, results with confidence intervals")
     w.add_argument("spec", help="YAML: base: <scenario.yaml>, grid: {dotted.path: [values]}, seeds: [..]")
     w.add_argument("--out", default=None)
+    sub.add_parser("dump", help="print the default scenario as commented YAML")
     rl = sub.add_parser("real", help="import WMS CSVs, replay them in the model, validate (optionally calibrate)")
     rl.add_argument("folder")
     rl.add_argument("--scenario", default="scenarios/baseline.yaml")
@@ -81,6 +82,10 @@ def main():
     rl.add_argument("--staffing", default=None, help="pickers,drivers,packers per shift, e.g. 3,1,2")
     rl.add_argument("--release", default=None, help="release strategy name, e.g. batch")
     a = ap.parse_args()
+    if a.cmd == "dump":
+        from .config import dump_yaml
+        print(dump_yaml(Scenario()), end="")
+        return
     if a.cmd == "real":
         return real_cmd(a)
     if a.cmd == "sweep":

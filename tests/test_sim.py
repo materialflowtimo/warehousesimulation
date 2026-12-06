@@ -209,3 +209,24 @@ def test_oversize_zone_and_dimension_fit():
     big = ev[(ev.event == "picked") & (ev["info"] == "oversize")].order_id.unique()
     shipped = set(ev[ev.event == "shipped"].order_id)
     assert len(big) > 0 and sum(o in shipped for o in big) >= 0.9 * len(big)
+
+
+def test_scenario_files_extends_overrides_dump(tmp_path):
+    import pytest
+    import yaml
+
+    from warehousesim.config import SCENARIO_DIR, apply_overrides, crew_from, dump_yaml
+    base = Scenario.from_yaml(SCENARIO_DIR / "baseline.yaml")
+    assert base == Scenario()                                        # file holds exactly the code defaults
+    assert Scenario.model_validate(yaml.safe_load(dump_yaml(base))) == base      # dump round-trips
+    quick = Scenario.from_yaml(SCENARIO_DIR / "quick.yaml")          # extends: baseline.yaml
+    assert quick.workload.days == 7 and quick.workload.orders == 2000 and quick.layout.aisles == 10
+    sc = apply_overrides(base, "layout:\n  oversize_nodes: 12\ntimes:\n  pick_base: 25\n")
+    assert sc.layout.oversize_nodes == 12 and sc.times.pick_base == 25 and sc.times.pack_base == base.times.pack_base
+    with pytest.raises(Exception):
+        apply_overrides(base, "layout:\n  gibtsnicht: 3\n")           # typos fail loudly
+    assert crew_from(base) == (3, 1, 2)
+    (tmp_path / "a.yaml").write_text("name: a\nseed: 5\n")
+    (tmp_path / "b.yaml").write_text("extends: a.yaml\nworkload: {days: 3}\n")
+    b = Scenario.from_yaml(tmp_path / "b.yaml")
+    assert b.name == "a" and b.seed == 5 and b.workload.days == 3

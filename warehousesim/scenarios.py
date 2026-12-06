@@ -4,13 +4,29 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .data.synthetic import SyntheticConfig
 from .model.layout import LayoutConfig
 
 
+def merge_dicts(base: dict, over: dict) -> dict:
+    """Deep merge: dicts are merged key by key, everything else (incl. lists) is replaced."""
+    out = dict(base)
+    for k, v in (over or {}).items():
+        out[k] = merge_dicts(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_yaml_dict(path: str | Path) -> dict:
+    path = Path(path)
+    d = yaml.safe_load(path.read_text()) or {}
+    parent = d.pop("extends", None)
+    return merge_dicts(load_yaml_dict(path.parent / parent), d) if parent else d
+
+
 class WorkerGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     role: str
     count: int
     skills: list[str]
@@ -21,6 +37,7 @@ class WorkerGroup(BaseModel):
 
 class Times(BaseModel):
     """Mean handling times in seconds (lognormal noise sigma=noise)."""
+    model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     unload_hu: float = 90.0
     putaway_pickup: float = 40.0
     putaway_store: float = 30.0
@@ -36,6 +53,7 @@ class Times(BaseModel):
 
 
 class StrategySpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     putaway: str | dict = "nearest"
     dispatching: str | dict = "nearest"
     release: str | dict = "immediate"
@@ -44,6 +62,7 @@ class StrategySpec(BaseModel):
 
 
 class Disruptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     forklift_mtbf_h: float = 0.0     # mean time between forklift breakdowns (0 = off); 1 forklift down at a time
     forklift_mttr_h: float = 2.0     # mean repair time
     absence_prob: float = 0.0        # probability that a worker is absent on a given day
@@ -52,6 +71,7 @@ class Disruptions(BaseModel):
 
 
 class Scenario(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     name: str = "baseline"
     seed: int = 1
     drain_days: int = 2                     # run on after last arrival to finish work
@@ -91,4 +111,6 @@ class Scenario(BaseModel):
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "Scenario":
-        return cls.model_validate(yaml.safe_load(Path(path).read_text()))
+        """Load a scenario file. `extends: other.yaml` (relative to the file) inherits everything from
+        another file; the keys given here are deep-merged on top."""
+        return cls.model_validate(load_yaml_dict(path))
