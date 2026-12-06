@@ -7,10 +7,11 @@ from functools import lru_cache
 import networkx as nx
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class LayoutConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     aisles: int = 10
     positions: int = 25
     aisle_spacing: float = 4.0       # m between aisles
