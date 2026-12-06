@@ -264,13 +264,13 @@ class Warehouse:
         with self.docks.request() as req:
             yield req
             self.emit("dock_assigned", "delivery", d["id"], duration=self.env.now - t0)
-            for sku, qty in d["lines"]:
+            for i, (sku, qty) in enumerate(d["lines"]):
                 yield self.env.timeout(self._dur(self.times.unload_hu))
                 vol = qty * self.uv[sku]
-                self.add_putaway(sku, qty, vol, self.layout.IN)
+                self.add_putaway(sku, qty, vol, self.layout.IN, key=f"{d['id']}:{i}")
 
-    def add_putaway(self, sku, qty, vol, src):
-        self.add_task("putaway", src, sku=sku, qty=qty, volume=vol, src=src,
+    def add_putaway(self, sku, qty, vol, src, key=None):
+        self.add_task("putaway", src, sku=sku, qty=qty, volume=vol, src=src, key=key,
                       needs_forklift=vol > self.sc.pallet_volume)
 
     def _on_return(self, r):
@@ -361,7 +361,7 @@ class Warehouse:
         yield self.env.timeout(self._dur(self.times.putaway_store))
         self.inv.add(slot, hu["sku"], hu["qty"])
         self.emit("stored", "slot", slot, worker=w.id, node=lay.names[node], sku=hu["sku"],
-                  qty=hu["qty"], slot=slot, volume=hu["volume"])
+                  qty=hu["qty"], slot=slot, volume=hu["volume"], info=hu.get("key"))
 
     def _do_pick(self, w, t):
         lay, tm = self.layout, self.times
@@ -425,7 +425,7 @@ class Warehouse:
         yield self.env.timeout(self._dur(self.times.return_inspect))
         if self.rng.get("returns").random() < self.sc.return_restock_prob:
             self.emit("return_restocked", "return", p["return_id"], worker=w.id, sku=p["sku"], qty=p["qty"])
-            self.add_putaway(p["sku"], p["qty"], p["qty"] * self.uv[p["sku"]], self.layout.RET)
+            self.add_putaway(p["sku"], p["qty"], p["qty"] * self.uv[p["sku"]], self.layout.RET, key=p["return_id"])
         else:
             self.emit("return_disposed", "return", p["return_id"], worker=w.id, sku=p["sku"], qty=p["qty"])
 

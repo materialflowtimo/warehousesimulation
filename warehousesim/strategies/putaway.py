@@ -78,3 +78,24 @@ class SameSkuPutaway(_Fit):
         else:
             cost = lay.D[hu["src"], nodes]
         return int(idx[np.argmin(cost + waste)])
+
+
+@register("putaway", "replay")
+class ReplayPutaway(_Fit):
+    """Re-play recorded putaway decisions (key -> layout node name) from a CSV; anything not
+    recorded or not possible falls back to 'nearest'. Used for what-if against real behaviour."""
+    def __init__(self, path: str):
+        import pandas as pd
+        df = pd.read_csv(path)
+        self.target = dict(zip(df["key"].astype(str), df["node"]))
+        self.fallback = NearestPutaway()
+
+    def choose(self, sim, hu):
+        node = sim.layout.index.get(self.target.get(str(hu.get("key"))))
+        if node is not None:
+            idx, waste = self._cands(sim, hu)
+            if idx.size:
+                m = sim.layout.slot_node[idx] == node
+                if m.any():
+                    return int(idx[m][np.argmin(waste[m])])
+        return self.fallback.choose(sim, hu)

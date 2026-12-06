@@ -84,7 +84,7 @@ layout = _layout(sc.model_dump_json())
 ev, horizon = _run(sc.model_dump_json())
 K = kpis(ev, horizon)
 
-tab_kpi, tab_anim, tab_cmp = st.tabs(["KPIs", "2D-Ansicht", "Strategievergleich"])
+tab_kpi, tab_anim, tab_cmp, tab_real = st.tabs(["KPIs", "2D-Ansicht", "Strategievergleich", "Realdaten"])
 
 with tab_kpi:
     c = st.columns(5)
@@ -147,3 +147,32 @@ with tab_cmp:
         df["variant"] = df.putaway + " / " + df.dispatching + " / " + df.routing
         st.plotly_chart(px.bar(df, x="variant", y="walked_km_total", title="Gelaufene Strecke (km)"),
                         width="stretch")
+
+with tab_real:
+    st.caption("WMS-CSV-Ordner importieren, im Modell nachspielen und gegen die beobachteten Ergebnisse validieren "
+               "(Format: docs/real-data.md). Beispiel: examples/fake_real (erfundene 'Realität').")
+    folder = st.text_input("Ordner", "examples/fake_real")
+    cal = st.checkbox("Handlingzeiten kalibrieren", True)
+    rel = st.selectbox("Auftragsfreigabe im Modell", list(REGISTRY["release"]), index=list(REGISTRY["release"]).index("batch"),
+                       key="real_rel")
+    if st.button("Importieren & validieren"):
+        from warehousesim.analysis.validation import validate
+        from warehousesim.data.calibration import calibrate_times
+        from warehousesim.data.wms import import_wms, scenario_for
+        wl, real, rep = import_wms(folder)
+        st.text(str(rep))
+        scr = scenario_for(wl, Scenario().with_staffing(pickers, drivers, packers))
+        scr.strategies.release = rel
+        ev0, _ = run(scr, wl)
+        v0 = validate(real, ev0)
+        st.subheader("Modell mit Standardzeiten")
+        st.dataframe(v0.summary.round(3), width="stretch")
+        if cal and real.tasks is not None:
+            scr.times, _ = calibrate_times(scr, wl, real.tasks)
+            ev1, _ = run(scr, wl)
+            v1 = validate(real, ev1)
+            st.subheader("Nach Kalibrierung")
+            st.dataframe(v1.summary.round(3), width="stretch")
+            v0 = v1
+        d = v0.daily.melt("day", ["real_shipped", "sim_shipped"], var_name="Quelle", value_name="Aufträge")
+        st.plotly_chart(px.line(d, x="day", y="Aufträge", color="Quelle", title="Versandte Aufträge je Tag"), width="stretch")
