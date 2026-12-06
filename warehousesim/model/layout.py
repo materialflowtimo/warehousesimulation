@@ -17,6 +17,8 @@ class LayoutConfig(BaseModel):
     position_spacing: float = 2.5    # m between nodes along an aisle
     slot_types: dict[str, float] = {"S": 100.0, "M": 400.0, "L": 1600.0}   # volume in litres
     slots_per_node: dict[str, int] = {"S": 20, "M": 14, "L": 6}            # 40 per node
+    reserve_above: float = 400.0     # slots bigger than this are 'reserve' (pallet) slots, rest 'forward' (pick)
+    hazmat_aisles: int = 1           # last N aisles are hazmat-only
 
 
 class Layout:
@@ -87,6 +89,8 @@ class Layout:
         self.slot_vol = np.array(vol, dtype=float)
         self.slot_type = np.array(typ)
         self.n_slots = len(vol)
+        self.slot_reserve = self.slot_vol > cfg.reserve_above
+        self.slot_hazmat = self.aisle_of[self.slot_node] >= cfg.aisles - cfg.hazmat_aisles
 
         self.IN, self.PACK = self.index["IN"], self.index["PACK"]
         self.OUT, self.RET = self.index["OUT"], self.index["RET"]

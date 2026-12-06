@@ -10,10 +10,13 @@ class _Fit(PutawayStrategy):
     waste_weight = 15.0   # metres of "cost" for completely wasting a slot
 
     def _cands(self, sim, hu):
-        free = sim.inv.free
-        idx = np.flatnonzero(free >= hu["volume"] - 1e-9)
+        ok = (sim.inv.free >= hu["volume"] - 1e-9) & sim.hazmat_ok(hu["sku"])
+        idx = np.flatnonzero(ok & (sim.slot_reserve == (sim.tier_of(hu) == "reserve")))
+        if idx.size == 0 and not hu.get("strict"):
+            idx = np.flatnonzero(ok)          # other tier as fallback
         if idx.size == 0:
             return idx, None
+        free = sim.inv.free
         waste = (free[idx] - hu["volume"]) / sim.layout.slot_vol[idx]
         return idx, self.waste_weight * waste
 

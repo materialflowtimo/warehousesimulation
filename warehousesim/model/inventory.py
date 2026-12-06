@@ -37,8 +37,8 @@ class Inventory:
     def allocate(self, sku: str, qty: int, ref_node: int) -> list[tuple[int, int]]:
         """Reserve up to qty from slots nearest to ref_node. Returns [(slot, qty)]."""
         lay = self.layout
-        cands = sorted(self.sku_slots.get(sku, {}).items(),
-                       key=lambda kv: lay.D[ref_node, lay.slot_node[kv[0]]])
+        cands = sorted(self.sku_slots.get(sku, {}).items(),   # forward slots first, then nearest
+                       key=lambda kv: (bool(lay.slot_reserve[kv[0]]), lay.D[ref_node, lay.slot_node[kv[0]]]))
         out, need = [], qty
         for slot, have in cands:
             avail = have - self.reserved[(slot, sku)]
@@ -51,6 +51,11 @@ class Inventory:
             if need == 0:
                 break
         return out
+
+    def available(self, sku: str, reserve: bool) -> int:
+        lay = self.layout
+        return sum(q - self.reserved[(s, sku)] for s, q in self.sku_slots.get(sku, {}).items()
+                   if bool(lay.slot_reserve[s]) == reserve)
 
     def total_stock(self, sku: str) -> int:
         return sum(self.sku_slots.get(sku, {}).values())

@@ -37,6 +37,7 @@ class StrategySpec(BaseModel):
     putaway: str | dict = "nearest"
     dispatching: str | dict = "nearest"
     release: str | dict = "immediate"
+    replenishment: str | dict = "min_days"
     routing: str | dict = "nearest_neighbor"
 
 
@@ -47,6 +48,8 @@ class Scenario(BaseModel):
     layout: LayoutConfig = Field(default_factory=LayoutConfig)
     workload: SyntheticConfig = Field(default_factory=SyntheticConfig)
     docks: int = 2
+    pack_stations: int = 3
+    aisle_capacity: int = 2                 # workers allowed in one aisle at a time (0 = unlimited)
     forklifts: int = 3
     forklift_speed: float = 2.5
     pallet_volume: float = 400.0            # HUs above this need a forklift
