@@ -15,22 +15,14 @@ from ..analysis.kpis import kpis, order_table, queue_series, worker_table
 from ..api import run
 from ..data.synthetic import DAY, generate
 from ..model.layout import Layout
-from ..scenarios import Scenario, WorkerGroup
+from ..scenarios import Scenario
 from .replay import Replay
 
 STATES = ["idle", "pick", "putaway", "pack", "return_check"]
 
 
-def scenario(pickers=3, drivers=1, packers=2, **strat) -> Scenario:
-    sc = Scenario()
-    sc.workers = [
-        WorkerGroup(role="picker", count=pickers, skills=["pick", "return_check"], shift=(6, 14)),
-        WorkerGroup(role="picker", count=pickers, skills=["pick", "return_check"], shift=(14, 22)),
-        WorkerGroup(role="driver", count=drivers, skills=["putaway"], start="IN", shift=(6, 14)),
-        WorkerGroup(role="driver", count=drivers, skills=["putaway"], start="IN", shift=(14, 22)),
-        WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(6, 14)),
-        WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(14, 22)),
-    ]
+def scenario(pickers=3, drivers=2, packers=2, **strat) -> Scenario:
+    sc = Scenario().with_staffing(pickers, drivers, packers)
     for k, v in strat.items():
         setattr(sc.strategies, k, v)
     return sc

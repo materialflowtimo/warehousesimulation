@@ -30,6 +30,10 @@ def order_steps(ev: pd.DataFrame, order_id: str) -> pd.DataFrame:
           ("Kommissionieren (inkl. Warten)", "order_released", "picked_order"),
           ("Packen (inkl. Warten)", "picked_order", "packed"),
           ("Warten auf Versand (Cut-off)", "packed", "shipped")]
+    if np.isnan(t["packed"]):                       # production order: picked into Gitterboxen and driven to production
+        st = [("Warten auf Freigabe (inkl. Gitterbox)", "order_arrived", "order_released"),
+              ("Kommissionieren (inkl. Warten)", "order_released", "picked_order"),
+              ("Zur Produktion fahren (inkl. Warten)", "picked_order", "shipped")]
     return pd.DataFrame([dict(Stufe=n, Stunden=(t[b] - t[a]) / 3600) for n, a, b in st if not np.isnan(t[a] + t[b])])
 
 
@@ -45,7 +49,10 @@ def worker_gantt(ev: pd.DataFrame, worker: str, day: int):
     m["Aufgabe"] = m["info"]
     fig = px.timeline(m, x_start="Start", x_end="Ende", y=[worker] * len(m), color="Aufgabe",
                       color_discrete_map={"pick": "#257de0", "putaway": "#f47230", "pack": "#008a17",
-                                          "return_check": "#6a4ce2", "replenish": "#f2a600"})
+                                          "return_check": "#6a4ce2", "replenish": "#f2a600",
+                                          "pick_forklift": "#d93025", "pick_team": "#9334e6", "assist": "#c58af9",
+                                          "depalletize": "#12b5cb", "putaway_shelf": "#f29900",
+                                          "deliver": "#a52714"})
     fig.update_yaxes(title="", visible=False)
     fig.update_layout(height=200, margin=dict(l=0, r=0, t=10, b=0))
     return fig

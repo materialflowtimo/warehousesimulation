@@ -48,6 +48,13 @@ class Times(BaseModel):
     pack_drop: float = 15.0
     return_inspect: float = 120.0
     pick_oversize: float = 60.0       # handling per unit, oversize (forklift)
+    pick_racking_base: float = 40.0   # forklift picking from a Racking position: per stop
+    pick_racking_per_unit: float = 10.0
+    pick_heavy_per_unit: float = 25.0  # two people lift one heavy unit onto the trolley
+    depal_base: float = 60.0          # depalletizing one pallet: set-up
+    depal_per_unit: float = 4.0       # ... per unit
+    shelf_store: float = 25.0         # storing one chunk on a Shelf (manual)
+    deliver_handover: float = 120.0   # handing Gitterboxen over to the production
     pack_oversize: float = 90.0       # extra packing/strapping time per oversize line
     noise: float = 0.2
 
@@ -82,21 +89,28 @@ class Scenario(BaseModel):
     aisle_capacity: int = 2                 # workers allowed in one aisle at a time (0 = unlimited)
     forklifts: int = 3
     forklift_speed: float = 2.5
-    pallet_volume: float = 400.0            # HUs above this need a forklift
+    trolleys: int = 3                       # trolleys for team picks of heavy parts
+    gitterboxen: int = 40                   # wire-mesh boxes for production orders
+    gb_volume: float = 1200.0               # litres per Gitterbox
+    heavy_kg: float = 20.0                  # units at least this heavy are picked by two people with a trolley
+    shelf_chunk_volume: float = 400.0       # depalletized goods are moved to the Shelf in chunks of this size
+    forward_cover_days: float = 14.0        # depalletize a delivery while the Shelf holds < this many days of demand; else pallet -> Racking
     return_restock_prob: float = 0.7
     times: Times = Field(default_factory=Times)
     workers: list[WorkerGroup] = [
         WorkerGroup(role="picker", count=3, skills=["pick", "return_check"], shift=(6, 14)),
         WorkerGroup(role="picker", count=3, skills=["pick", "return_check"], shift=(14, 22)),
-        WorkerGroup(role="driver", count=1, skills=["putaway"], start="IN", shift=(6, 14)),
-        WorkerGroup(role="driver", count=1, skills=["putaway"], start="IN", shift=(14, 22)),
+        WorkerGroup(role="driver", count=2, skills=["putaway"], start="IN", shift=(6, 14)),
+        WorkerGroup(role="driver", count=2, skills=["putaway"], start="IN", shift=(14, 22)),
         WorkerGroup(role="packer", count=2, skills=["pack"], shift=(6, 14)),
         WorkerGroup(role="packer", count=1, skills=["pack"], shift=(14, 22)),
+        WorkerGroup(role="receiver", count=1, skills=["depalletize", "putaway_shelf"], start="IN", shift=(6, 14)),
+        WorkerGroup(role="receiver", count=1, skills=["depalletize", "putaway_shelf"], start="IN", shift=(14, 22)),
     ]
     strategies: StrategySpec = Field(default_factory=StrategySpec)
     disruptions: Disruptions = Field(default_factory=Disruptions)
 
-    def with_staffing(self, pickers: int, drivers: int, packers: int) -> "Scenario":
+    def with_staffing(self, pickers: int, drivers: int, packers: int, receivers: int = 1) -> "Scenario":
         """Copy with the standard early/late shift crews of the given size (per shift)."""
         sc = self.model_copy(deep=True)
         sc.workers = [
@@ -106,6 +120,8 @@ class Scenario(BaseModel):
             WorkerGroup(role="driver", count=drivers, skills=["putaway", "replenish"], start="IN", shift=(14, 22)),
             WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(6, 14)),
             WorkerGroup(role="packer", count=packers, skills=["pack"], shift=(14, 22)),
+            WorkerGroup(role="receiver", count=receivers, skills=["depalletize", "putaway_shelf"], start="IN", shift=(6, 14)),
+            WorkerGroup(role="receiver", count=receivers, skills=["depalletize", "putaway_shelf"], start="IN", shift=(14, 22)),
         ]
         return sc
 

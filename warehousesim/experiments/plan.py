@@ -5,7 +5,7 @@ Columns
   replications   number of replications; seeds = base seed, base seed+1, ... (optional, default 1)
   seeds          explicit seeds, e.g. "1,2,3" (instead of replications)
   base           scenario file from scenarios/ to start from, e.g. "quick" (optional)
-  staffing       crew per shift "pickers/drivers/packers", e.g. "3/1/2"
+  staffing       crew per shift "pickers/drivers/packers[/receivers]", e.g. "3/2/2" or "3/2/2/1"
   anything else  a dotted scenario parameter, e.g. strategies.putaway, layout.aisles, workload.orders,
                  times.pick_base, disruptions.surge_factor, forklifts, seed ... (see scenarios/baseline.yaml)
 Strategy parameters: batch(max_orders=3, interval_min=20). Lists/dicts as YAML: [6, 14]. Empty cell = keep base.
@@ -127,8 +127,8 @@ def build_runs(plan: pd.DataFrame, base: Scenario, scenario_dir: Path | None = N
             st = parse_cell("staffing", row.get("staffing"))
             if st is not None:
                 crew = [int(x) for x in re.split(r"[/\-;:, ]+", str(st).strip()) if x]
-                if len(crew) != 3:
-                    raise ValueError(f"staffing must be 'pickers/drivers/packers', got '{st}'")
+                if len(crew) not in (3, 4):
+                    raise ValueError(f"staffing must be 'pickers/drivers/packers[/receivers]', got '{st}'")
                 sc = sc.with_staffing(*crew)
                 params["staffing"] = "/".join(map(str, crew))
             for cat in STRATEGY_CATS:                                  # unknown strategy names / parameters

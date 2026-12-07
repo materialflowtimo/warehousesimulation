@@ -22,11 +22,13 @@ import pandas as pd
 from .synthetic import DAY, Workload
 
 DEFAULT_COLS = {
-    "orders": dict(order_id="order_id", ts="created_at", due_ts="promised_ship_at", sku="sku", qty="qty"),
+    "orders": dict(order_id="order_id", ts="created_at", due_ts="promised_ship_at", sku="sku", qty="qty",
+                   kind="order_type"),
     "deliveries": dict(delivery_id="delivery_id", ts="arrived_at", sku="sku", qty="qty"),
     "returns": dict(return_id="return_id", ts="received_at", sku="sku", qty="qty"),
     "skus": dict(sku="sku", unit_volume="unit_volume_l", hazmat="hazmat", length_cm="length_cm",
-                 width_cm="width_cm", height_cm="height_cm", oversize="oversize"),
+                 width_cm="width_cm", height_cm="height_cm", oversize="oversize", weight_kg="weight_kg",
+                 racking="racking"),
     "stock": dict(sku="sku", qty="qty"),
     "shipments": dict(order_id="order_id", shipped="shipped_at"),
     "tasks": dict(kind="task_type", worker="worker", start="started_at", end="finished_at"),
@@ -35,7 +37,8 @@ DEFAULT_COLS = {
 FILES = dict(orders="orders.csv", deliveries="receipts.csv", returns="returns.csv", skus="articles.csv",
              stock="stock.csv", shipments="shipments.csv", tasks="tasks.csv", putaways="putaways.csv")
 REQUIRED = {"orders", "deliveries", "returns", "skus"}
-OPTIONAL_COLS = {"skus": {"hazmat", "length_cm", "width_cm", "height_cm", "oversize"}, "orders": {"due_ts"}}
+OPTIONAL_COLS = {"skus": {"hazmat", "length_cm", "width_cm", "height_cm", "oversize", "weight_kg", "racking"},
+                 "orders": {"due_ts", "kind"}}
 OVERSIZE_MIN_LENGTH_CM = 150.0     # default rule if articles.csv has dimensions but no oversize flag
 
 
@@ -106,6 +109,14 @@ def import_wms(folder, mapping: dict | None = None, tz: str | None = None, cutof
             sk["oversize"] = False
         rep.warn("articles: no dimensions -> assuming cubes of the given volume, no oversize goods")
     sk["oversize"] = sk["oversize"].fillna(False).astype(bool)
+    if "weight_kg" not in sk:
+        sk["weight_kg"] = 0.0
+        rep.warn("articles: no weight_kg -> no heavy goods (no team picks)")
+    sk["weight_kg"] = sk["weight_kg"].fillna(0.0).astype(float)
+    if "racking" not in sk:
+        sk["racking"] = False
+        rep.warn("articles: no racking flag -> only goods too big for a Shelf slot are stored in the Racking")
+    sk["racking"] = sk["racking"].fillna(False).astype(bool)
     sk.loc[sk.oversize, "hazmat"] = False
     bad = ~(sk.unit_volume > 0)
     if bad.any():
@@ -134,8 +145,13 @@ def import_wms(folder, mapping: dict | None = None, tz: str | None = None, cutof
     if dup:
         rep.warn(f"orders: {dup} duplicate (order, sku) lines merged")
         orders = orders.groupby(["order_id", "sku"], as_index=False, sort=False).agg(
-            ts=("ts", "min"), due_ts=("due_ts", "min"), qty=("qty", "sum"))
-    orders = orders.sort_values(["ts", "order_id"], kind="stable")[["order_id", "ts", "due_ts", "sku", "qty"]]
+            ts=("ts", "min"), due_ts=("due_ts", "min"), qty=("qty", "sum"),
+            **({"kind": ("kind", "first")} if "kind" in orders else {}))
+    if "kind" in orders:
+        orders["kind"] = orders["kind"].astype(str).str.lower().where(lambda k: k.isin(["customer", "production"]), "customer")
+    else:
+        orders["kind"] = "customer"
+    orders = orders.sort_values(["ts", "order_id"], kind="stable")[["order_id", "ts", "due_ts", "sku", "qty", "kind"]]
     deliveries = clean(t["deliveries"], "receipts").sort_values("ts", kind="stable")
     returns = clean(t["returns"], "returns").sort_values("ts", kind="stable")
     for df in (orders, deliveries, returns):
@@ -163,7 +179,7 @@ def import_wms(folder, mapping: dict | None = None, tz: str | None = None, cutof
         tk = tk.dropna(subset=["start", "end"])
         tk["dur"] = tk.end - tk.start
         tasks = tk[tk.dur >= 0]
-    wl = Workload(sk[["sku", "unit_volume", "abc", "hazmat", *dims, "oversize"]].reset_index(drop=True),
+    wl = Workload(sk[["sku", "unit_volume", "abc", "hazmat", *dims, "oversize", "weight_kg", "racking"]].reset_index(drop=True),
                   stock[stock.sku.isin(known) & (stock.qty > 0)].reset_index(drop=True),
                   deliveries.reset_index(drop=True), orders.reset_index(drop=True),
                   returns.reset_index(drop=True), horizon)
@@ -186,7 +202,8 @@ def export_wms(ev: pd.DataFrame, wl: Workload, folder, origin="2026-03-02") -> N
     ts = lambda s: (o + pd.to_timedelta(s, unit="s")).dt.strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
     od = wl.orders.copy()
     od["created_at"], od["promised_ship_at"] = ts(od.ts), ts(od.due_ts)
-    od[["order_id", "created_at", "promised_ship_at", "sku", "qty"]].to_csv(f / "orders.csv", index=False)
+    od["order_type"] = od["kind"] if "kind" in od else "customer"
+    od[["order_id", "created_at", "promised_ship_at", "sku", "qty", "order_type"]].to_csv(f / "orders.csv", index=False)
     d = wl.deliveries.copy()
     d["arrived_at"] = ts(d.ts)
     d[["delivery_id", "arrived_at", "sku", "qty"]].to_csv(f / "receipts.csv", index=False)
@@ -194,13 +211,13 @@ def export_wms(ev: pd.DataFrame, wl: Workload, folder, origin="2026-03-02") -> N
     r["received_at"] = ts(r.ts)
     r[["return_id", "received_at", "sku", "qty"]].to_csv(f / "returns.csv", index=False)
     wl.skus.rename(columns={"unit_volume": "unit_volume_l"})[
-        ["sku", "unit_volume_l", "hazmat", "length_cm", "width_cm", "height_cm", "oversize"]].to_csv(
+        ["sku", "unit_volume_l", "hazmat", "length_cm", "width_cm", "height_cm", "oversize", "weight_kg", "racking"]].to_csv(
         f / "articles.csv", index=False)
     wl.initial_stock.to_csv(f / "stock.csv", index=False)
     sh = ev[ev.event == "shipped"]
     pd.DataFrame({"order_id": sh.order_id, "shipped_at": ts(sh.ts)}).to_csv(f / "shipments.csv", index=False)
-    a = ev[ev.event == "task_start"][["entity_id", "ts", "worker", "info"]]
-    b = ev[ev.event == "task_end"][["entity_id", "ts"]].rename(columns={"ts": "te"})
+    a = ev[(ev.event == "task_start") & (ev["info"] != "assist")][["entity_id", "ts", "worker", "info"]]   # team helpers are no tasks of their own
+    b = ev[(ev.event == "task_end") & (ev["info"] != "assist")][["entity_id", "ts"]].rename(columns={"ts": "te"})
     m = a.merge(b, on="entity_id")
     pd.DataFrame({"task_type": m["info"], "worker": m.worker, "started_at": ts(m.ts),
                   "finished_at": ts(m.te)}).to_csv(f / "tasks.csv", index=False)

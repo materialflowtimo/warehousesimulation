@@ -10,7 +10,7 @@ from warehousesim.strategies import REGISTRY
 
 
 def small(**kw) -> Scenario:
-    sc = Scenario(layout=LayoutConfig(aisles=4, positions=8))
+    sc = Scenario(layout=LayoutConfig(aisles=5, positions=8, racking_aisles=2))
     sc.workload.days, sc.workload.orders, sc.workload.skus = 4, 300, 200
     for k, v in kw.items():
         setattr(sc.strategies, k, v)
@@ -19,7 +19,9 @@ def small(**kw) -> Scenario:
 
 def test_layout_connected_and_sized():
     lay = Layout(LayoutConfig())
-    assert lay.n_slots == 10_000 + 48 and lay.slot_oversize.sum() == 48    # shelves + oversize floor places
+    area = {a: int((lay.slot_area == a).sum()) for a in ("shelf", "racking", "oversize")}
+    assert area == {"shelf": 8575, "racking": 1500, "oversize": 48} and lay.n_slots == 10_123
+    assert lay.slot_oversize.sum() == 48 and lay.GB != lay.PROD
     assert np.isfinite(lay.D).all()
     assert lay.dist(lay.IN, lay.PACK) > 0
     p = lay.path(lay.IN, lay.RET)
@@ -43,8 +45,10 @@ def test_invariants():
     assert (ev.event == "task_start").sum() == (ev.event == "task_end").sum()
     # legal order lifecycle: arrived <= released <= packed <= shipped
     ot = order_table(ev).dropna(subset=["shipped"])
-    assert (ot.arrived <= ot.released).all() and (ot.released <= ot.packed).all()
-    assert (ot.packed <= ot.shipped).all()
+    assert (ot.arrived <= ot.released).all() and (ot.released <= ot.shipped).all()
+    cu = ot[ot.kind == "customer"]
+    assert (cu.released <= cu.packed).all() and (cu.packed <= cu.shipped).all()
+    assert ot.packed[ot.kind == "production"].isna().all()                # production goes via Gitterbox, not packing
     # stock conservation: initial + stored - picked == final stock
     q = lambda e: ev[ev.event == e].qty.sum()  # noqa: E731
     final = sum(sum(d.values()) for d in inv.sku_slots.values())
@@ -178,7 +182,8 @@ def test_min_staffing_and_inspect():
     t, best = min_staffing(sc, pickers=(1, 3), drivers=(1,), packers=(1,), seeds=(1,), target_on_time=0.9)
     assert best is not None and best.heads == 3 + 0 or best.heads >= 3
     ev, wh = run(sc)
-    oid = ev[ev.event == "shipped"].order_id.iloc[0]
+    ot = order_table(ev)
+    oid = ot[(ot.kind == "customer") & ot.shipped.notna()].index[0]
     assert len(ins.order_events(ev, oid)) >= 5 and len(ins.order_steps(ev, oid)) >= 3
     assert ins.pick_heatmap(ev, wh.layout) is not None
 
@@ -204,7 +209,7 @@ def test_oversize_zone_and_dimension_fit():
             assert bool(lay.slot_oversize[slot]) == bool(wh.oversize[sku])            # oversize only in oversize area
             u = wh.udims[sku]
             assert all(u[i] <= lay.slot_dims[slot, i] + 1e-6 for i in range(3))     # unit fits the slot
-    assert ((ev.event == "task_end") & (ev["info"] == "pick_oversize")).sum() > 0
+    assert ((ev.event == "picked") & (ev["info"] == "oversize")).sum() > 0
     # orders with oversize lines are still shipped (both parts must reach packing)
     big = ev[(ev.event == "picked") & (ev["info"] == "oversize")].order_id.unique()
     shipped = set(ev[ev.event == "shipped"].order_id)
@@ -225,7 +230,7 @@ def test_scenario_files_extends_overrides_dump(tmp_path):
     assert sc.layout.oversize_nodes == 12 and sc.times.pick_base == 25 and sc.times.pack_base == base.times.pack_base
     with pytest.raises(Exception):
         apply_overrides(base, "layout:\n  gibtsnicht: 3\n")           # typos fail loudly
-    assert crew_from(base) == (3, 1, 2)
+    assert crew_from(base) == (3, 2, 2, 1)
     (tmp_path / "a.yaml").write_text("name: a\nseed: 5\n")
     (tmp_path / "b.yaml").write_text("extends: a.yaml\nworkload: {days: 3}\n")
     b = Scenario.from_yaml(tmp_path / "b.yaml")
@@ -259,3 +264,64 @@ def test_experiment_plan_csv_xlsx_errors(tmp_path):
     bad = read_plan(io.StringIO("run,strategies.putaway,layout.gibtsnicht,staffing\nx,nope,1,\ny,abc,,3/1\n"), "b.csv")
     _, errs = build_runs(bad, base)
     assert len(errs) == 2 and "Zeile 2" in errs[0] and "Zeile 3" in errs[1]
+
+
+def test_racking_shelf_areas_and_forklift_picks():
+    ev, wh = run(small())
+    lay = wh.layout
+    assert set(wh.area.values()) == {"shelf", "racking", "oversize"}
+    for sku, d in wh.inv.sku_slots.items():
+        for slot in d:
+            a = lay.slot_area[slot]
+            assert a == wh.area[sku] or (wh.area[sku] == "shelf" and a == "racking")   # shelf SKUs: pallets may be reserve
+    # racking/oversize goods are picked by a forklift driver only
+    pf = ev[(ev.event == "task_end") & (ev["info"] == "pick_forklift")]
+    assert len(pf) > 0 and set(pf.worker.str.rstrip("0123456789")) == {"driver"}
+    assert ((ev.event == "picked") & (ev["info"] == "racking")).sum() > 0
+
+
+def test_heavy_parts_are_picked_in_teams_with_trolley():
+    sc = small()
+    sc.heavy_kg = 5.0                                   # many heavy parts
+    ev, wh = run(sc)
+    tp = ev[(ev.event == "task_start") & (ev["info"] == "pick_team")]
+    asst = ev[(ev.event == "task_start") & (ev["info"] == "assist")]
+    assert len(tp) > 0 and len(tp) == len(asst)
+    m = tp.merge(asst, on="entity_id")
+    assert (m.worker_x != m.worker_y).all()             # a second person helps
+    assert wh.trolleys_free == sc.trolleys               # trolleys come back
+    # both are busy for exactly the same time
+    te = ev[(ev.event == "task_end") & ev.entity_id.isin(tp.entity_id)]
+    d = te.groupby("entity_id").duration.nunique()
+    assert (d == 1).all()
+    # with no trolley nobody can do it
+    sc0 = small()
+    sc0.heavy_kg, sc0.trolleys = 5.0, 0
+    ev0, _ = run(sc0)
+    assert ((ev0.event == "task_end") & (ev0["info"] == "pick_team")).sum() == 0
+
+
+def test_depalletizing_and_pallets_into_racking():
+    ev, wh = run(small())
+    dp = ev[ev.event == "depalletized"]
+    assert len(dp) > 0
+    st = ev[(ev.event == "task_end") & (ev["info"] == "putaway_shelf")]
+    assert len(st) > 0 and set(st.worker.str.rstrip("0123456789")) == {"receiver"}
+    pallets = ev[(ev.event == "task_end") & (ev["info"] == "putaway")]
+    assert set(pallets.worker.str.rstrip("0123456789")) <= {"driver"}             # pallets only with forklift
+    assert wh.fwd_incoming and all(v == 0 for v in wh.fwd_incoming.values())      # everything was shelved
+
+
+def test_production_orders_via_gitterboxen():
+    sc = small()
+    sc.gitterboxen = 2                                    # scarce boxes -> orders wait for one
+    ev, wh = run(sc)
+    ot = order_table(ev)
+    prod = ot[ot.kind == "production"]
+    assert len(prod) > 20 and prod.shipped.notna().all() and prod.packed.isna().all()
+    assert (ev.event == "gb_wait").sum() > 0
+    assert wh.gb_free == 2 and not wh.gb_queue            # all boxes returned, nothing stuck
+    dl = ev[(ev.event == "task_end") & (ev["info"] == "deliver")]
+    assert len(dl) == len(prod) and set(dl.worker.str.rstrip("0123456789")) == {"driver"}
+    k = kpis(ev, wh.t_end)
+    assert k["orders_production"] == len(prod) and "lead_time_h_mean_customer" in k

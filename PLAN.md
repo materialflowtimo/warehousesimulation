@@ -233,6 +233,14 @@ Jede Phase endet mit lauffähigem Stand, Tests und kurzer Doku; wir passen den P
 
 Einlagerstrategien: random, nearest, same_sku, abc (A nah am Packplatz), full_turnover (Einzelrang je Artikel, statisch mit Vorwissen), full_turnover_dynamic (Rang nur aus bisherigen Picks), replay.
 
-Artikelgrößen: je Artikel Länge/Breite/Höhe (Volumen daraus abgeleitet); Lagerplätze haben Maße (S/M/L), ein Artikel darf nur dort liegen, wo er maßlich passt. Übergroße Artikel (ca. 3 %) lagern nur im eigenen Übergrößen-Bereich (Bodenplätze), werden per Stapler gepickt (Aufgabe `pick_oversize`) und mit dem Rest des Auftrags am Packplatz zusammengeführt.
+Artikelgrößen: je Artikel Länge/Breite/Höhe (Volumen daraus abgeleitet); Lagerplätze haben Maße (S/M/L), ein Artikel darf nur dort liegen, wo er maßlich passt. Übergroße Artikel (ca. 3 %) lagern nur im eigenen Übergrößen-Bereich (Bodenplätze), werden per Stapler gepickt (Aufgabe `pick_forklift`) und mit dem Rest des Auftrags am Packplatz zusammengeführt.
 
-Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).
+- [x] Phase 6: Lagerbereiche und Prozesse
+  - **Racking** (erste 3 Gänge, Palettenplätze, Stapler + Fahrer) und **Shelf** (kleine Plätze S/M, manuell, Gefahrgut-Gang) plus Übergrößen-Bereich; `layout.racking_aisles`.
+  - **Wareneingang vom LKW:** Shelf-Artikel werden **depalletiert** (Aufgabe `depalletize`, Rolle `receiver`) und portionsweise ins Shelf gebracht (`putaway_shelf`), solange das Shelf weniger als `forward_cover_days` Bedarf hält; sonst bleibt die Palette im Racking (Reserve, Nachschub per Stapler). Racking-Artikel (`racking`-Flag oder zu groß fürs Shelf) und Übergrößen kommen immer als **ungeöffnete Palette** per Stapler ins Racking.
+  - **Schwere Teile** (`heavy_kg`): Team-Pick – zwei Picker mit **Trolley** (`pick_team`, Ressource `trolleys`); der Helfer läuft mit und ist in der Zeit belegt (`assist`).
+  - **Racking-/Übergrößen-Picks** per Stapler (`pick_forklift`).
+  - **Auslagern:** Kundenaufträge → packen → Versand zum Cut-off. **Produktionsaufträge** (`kind=production`) werden in **Gitterboxen** gesammelt (Ressource `gitterboxen`, Wartezeit `gb_wait`) und per Stapler zur Produktion gefahren (`deliver`, `layout.prod_distance`).
+  - KPIs je Auftragsart (`on_time_rate_production`, `lead_time_h_mean_customer` …), Team-/Stapler-Picks, Depalettierungen.
+
+Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Trolley/Gitterbox ohne Wege (nur Anzahl), Depalettierplatz unbegrenzt (nur Personal), Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).

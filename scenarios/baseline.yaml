@@ -1,7 +1,3 @@
-# Standard-Szenario ("baseline"): ein Monat, 10.000 Aufträge, ~10.000 Lagerplätze, manuelles Lager + Stapler.
-# Alle Parameter stehen hier mit Standardwert. Das Dashboard lädt diese Datei beim Start;
-# in der Seitenleiste (Regler / 'Erweitert') änderst du sie für den laufenden Lauf.
-# Eigene Varianten: neue Datei mit  `extends: baseline.yaml`  und nur den geänderten Schlüsseln.
 name: baseline  # Name des Szenarios
 seed: 1  # Zufalls-Seed (gleicher Seed = gleiche Daten und Zufallszahlen)
 drain_days: 2  # Nachlauftage nach der letzten Ankunft, damit Aufträge fertig werden
@@ -10,27 +6,28 @@ layout:
   positions: 25  # Positionen (Knoten) je Gang
   aisle_spacing: 4.0  # Abstand der Gänge [m]
   position_spacing: 2.5  # Abstand der Positionen im Gang [m]
+  racking_aisles: 3  # Die ersten n Gänge sind Racking (große Regale, Stapler + Fahrer)
+  racking_slots_per_node: 20  # Palettenplätze je Position im Racking
+  # Shelf-Plätze (klein, manuell) je Position und Typ
+  shelf_slots_per_node:
+    S: 28
+    M: 21
   # Volumen je Platztyp [Liter]
   slot_types:
     S: 100.0
     M: 400.0
-    L: 1600.0
-  # Plätze je Position und Typ
-  slots_per_node:
-    S: 20
-    M: 14
-    L: 6
+    R: 1600.0
   # Maße je Platztyp [cm, Länge/Breite/Höhe]
   slot_dims:
     S: [60.0, 40.0, 40.0]
     M: [100.0, 60.0, 66.0]
-    L: [120.0, 80.0, 160.0]
+    R: [120.0, 80.0, 160.0]
+  hazmat_aisles: 1  # Die letzten n Gänge sind Gefahrgut-Gänge
   oversize_nodes: 8  # Positionen im Übergrößen-Bereich
   oversize_places_per_node: 6  # Bodenplätze je Position
   oversize_volume: 24000.0  # Volumen je Übergrößen-Platz [Liter]
   oversize_dims: [400.0, 200.0, 300.0]  # Maße je Übergrößen-Platz [cm]
-  reserve_above: 400.0  # Plätze über diesem Volumen = Reservelager [Liter]
-  hazmat_aisles: 1  # Die letzten n Gänge sind Gefahrgut-Gänge
+  prod_distance: 150.0  # Weg von der Gitterbox-Bereitstellung zur Produktion [m]
 workload:
   days: 30  # Simulierte Tage
   orders: 10000  # Aufträge insgesamt
@@ -43,12 +40,21 @@ workload:
   initial_cover_days: 12.0  # Anfangsbestand deckt so viele Tage Nachfrage
   max_hu_volume: 1500.0  # Größte Ladeeinheit [Liter]
   oversize_share: 0.03  # Anteil übergroßer Artikel (eigener Bereich)
+  racking_share: 0.12  # Anteil Artikel, die als Palette ungeöffnet ins Racking gehen
+  production_share: 0.15  # Anteil der Aufträge, die Produktionsaufträge (Gitterboxen) sind
+  production_lead_h: 8.0  # Produktionsaufträge sind so viele Stunden nach Eingang fällig
+  production_qty_mean: 4.0  # Produktionsaufträge: mittlere Stückzahl je Position
 docks: 2  # Entladetore im Wareneingang
 pack_stations: 3  # Packplätze (begrenzt)
 aisle_capacity: 2  # Personen, die gleichzeitig in einem Gang arbeiten dürfen (0 = unbegrenzt)
 forklifts: 3  # Anzahl Stapler (Geräte)
 forklift_speed: 2.5  # Fahrgeschwindigkeit mit Stapler [m/s]
-pallet_volume: 400.0  # Ladeeinheiten über diesem Volumen [Liter] brauchen einen Stapler
+trolleys: 3  # Trolleys für Team-Picks schwerer Teile
+gitterboxen: 40  # Gitterboxen für Produktionsaufträge
+gb_volume: 1200.0  # Volumen je Gitterbox [Liter]
+heavy_kg: 20.0  # Teile ab diesem Gewicht [kg] werden zu zweit mit Trolley gepickt
+shelf_chunk_volume: 400.0  # Depalettierte Ware geht in Portionen dieser Größe [Liter] ins Shelf
+forward_cover_days: 14.0  # Depalettieren nur, solange das Shelf weniger als x Tage Bedarf hält; sonst Palette ins Racking
 return_restock_prob: 0.7  # Anteil der Retouren, die wieder eingelagert werden
 times:
   unload_hu: 90.0  # Zeiten in Sekunden (Mittelwert): Entladen je Ladeeinheit
@@ -61,44 +67,63 @@ times:
   pack_drop: 15.0  # Abgabe am Packplatz
   return_inspect: 120.0  # Retoure prüfen
   pick_oversize: 60.0  # Übergröße picken je Stück
+  pick_racking_base: 40.0  # Racking-Pick mit Stapler: Grundzeit
+  pick_racking_per_unit: 10.0  # Racking-Pick je Stück
+  pick_heavy_per_unit: 25.0  # Schweres Teil zu zweit aufladen je Stück
+  depal_base: 60.0  # Depalettieren: Grundzeit je Palette
+  depal_per_unit: 4.0  # Depalettieren je Stück
+  shelf_store: 25.0  # Ablegen im Shelf (manuell)
+  deliver_handover: 120.0  # Übergabe der Gitterboxen an die Produktion
   pack_oversize: 90.0  # Zusatz-Packzeit je Übergrößen-Position
   noise: 0.2  # Streuung der Zeiten (lognormal, sigma)
 workers:
 - role: picker  # Rolle
   count: 3  # Anzahl Personen
-  skills: [pick, return_check]  # Aufgabenarten: pick, pack, putaway, return_check
+  skills: [pick, return_check]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
   speed: 1.2  # Gehgeschwindigkeit [m/s]
   start: PACK  # Startposition
   shift: [6.0, 14.0]  # Schicht [von, bis] in Uhr
 - role: picker  # Rolle
   count: 3  # Anzahl Personen
-  skills: [pick, return_check]  # Aufgabenarten: pick, pack, putaway, return_check
+  skills: [pick, return_check]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
   speed: 1.2  # Gehgeschwindigkeit [m/s]
   start: PACK  # Startposition
   shift: [14.0, 22.0]  # Schicht [von, bis] in Uhr
 - role: driver  # Rolle
-  count: 1  # Anzahl Personen
-  skills: [putaway]  # Aufgabenarten: pick, pack, putaway, return_check
+  count: 2  # Anzahl Personen
+  skills: [putaway]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
   speed: 1.2  # Gehgeschwindigkeit [m/s]
   start: IN  # Startposition
   shift: [6.0, 14.0]  # Schicht [von, bis] in Uhr
 - role: driver  # Rolle
-  count: 1  # Anzahl Personen
-  skills: [putaway]  # Aufgabenarten: pick, pack, putaway, return_check
+  count: 2  # Anzahl Personen
+  skills: [putaway]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
   speed: 1.2  # Gehgeschwindigkeit [m/s]
   start: IN  # Startposition
   shift: [14.0, 22.0]  # Schicht [von, bis] in Uhr
 - role: packer  # Rolle
   count: 2  # Anzahl Personen
-  skills: [pack]  # Aufgabenarten: pick, pack, putaway, return_check
+  skills: [pack]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
   speed: 1.2  # Gehgeschwindigkeit [m/s]
   start: PACK  # Startposition
   shift: [6.0, 14.0]  # Schicht [von, bis] in Uhr
 - role: packer  # Rolle
   count: 1  # Anzahl Personen
-  skills: [pack]  # Aufgabenarten: pick, pack, putaway, return_check
+  skills: [pack]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
   speed: 1.2  # Gehgeschwindigkeit [m/s]
   start: PACK  # Startposition
+  shift: [14.0, 22.0]  # Schicht [von, bis] in Uhr
+- role: receiver  # Rolle
+  count: 1  # Anzahl Personen
+  skills: [depalletize, putaway_shelf]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
+  speed: 1.2  # Gehgeschwindigkeit [m/s]
+  start: IN  # Startposition
+  shift: [6.0, 14.0]  # Schicht [von, bis] in Uhr
+- role: receiver  # Rolle
+  count: 1  # Anzahl Personen
+  skills: [depalletize, putaway_shelf]  # Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf
+  speed: 1.2  # Gehgeschwindigkeit [m/s]
+  start: IN  # Startposition
   shift: [14.0, 22.0]  # Schicht [von, bis] in Uhr
 strategies:
   putaway: nearest  # Einlagerung: random | nearest | same_sku | abc | full_turnover | full_turnover_dynamic

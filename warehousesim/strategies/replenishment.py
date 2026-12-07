@@ -24,6 +24,6 @@ class MinDays(ReplenishmentPolicy):
         if fwd > max(1, math.ceil(self.min_days * dd)):
             return 0
         res = sim.inv.available(sku, True)
-        cap = max(1, int(sim.sc.layout.reserve_above // sim.uv[sku]))
+        cap = max(1, int(sim.sc.shelf_chunk_volume // sim.uv[sku]))
         want = min(cap, max(1, math.ceil(self.target_days * dd)) - fwd)
         return max(0, min(res, want))

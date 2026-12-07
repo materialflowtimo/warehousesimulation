@@ -16,7 +16,11 @@ COMMENTS = {
     "docks": "Entladetore im Wareneingang", "pack_stations": "Packplätze (begrenzt)",
     "aisle_capacity": "Personen, die gleichzeitig in einem Gang arbeiten dürfen (0 = unbegrenzt)",
     "forklifts": "Anzahl Stapler (Geräte)", "forklift_speed": "Fahrgeschwindigkeit mit Stapler [m/s]",
-    "pallet_volume": "Ladeeinheiten über diesem Volumen [Liter] brauchen einen Stapler",
+    "trolleys": "Trolleys für Team-Picks schwerer Teile", "gitterboxen": "Gitterboxen für Produktionsaufträge",
+    "gb_volume": "Volumen je Gitterbox [Liter]",
+    "heavy_kg": "Teile ab diesem Gewicht [kg] werden zu zweit mit Trolley gepickt",
+    "shelf_chunk_volume": "Depalettierte Ware geht in Portionen dieser Größe [Liter] ins Shelf",
+    "forward_cover_days": "Depalettieren nur, solange das Shelf weniger als x Tage Bedarf hält; sonst Palette ins Racking",
     "return_restock_prob": "Anteil der Retouren, die wieder eingelagert werden",
     "days": "Simulierte Tage", "orders": "Aufträge insgesamt", "skus": "Anzahl Artikel",
     "open_hour": "Auftragseingang ab [Uhr]", "close_hour": "Auftragseingang bis [Uhr]",
@@ -28,7 +32,18 @@ COMMENTS = {
     "aisles": "Anzahl Gänge", "positions": "Positionen (Knoten) je Gang",
     "aisle_spacing": "Abstand der Gänge [m]", "position_spacing": "Abstand der Positionen im Gang [m]",
     "slot_types": "Volumen je Platztyp [Liter]", "slot_dims": "Maße je Platztyp [cm, Länge/Breite/Höhe]",
-    "slots_per_node": "Plätze je Position und Typ", "reserve_above": "Plätze über diesem Volumen = Reservelager [Liter]",
+    "racking_aisles": "Die ersten n Gänge sind Racking (große Regale, Stapler + Fahrer)",
+    "racking_slots_per_node": "Palettenplätze je Position im Racking",
+    "shelf_slots_per_node": "Shelf-Plätze (klein, manuell) je Position und Typ",
+    "prod_distance": "Weg von der Gitterbox-Bereitstellung zur Produktion [m]",
+    "racking_share": "Anteil Artikel, die als Palette ungeöffnet ins Racking gehen",
+    "production_share": "Anteil der Aufträge, die Produktionsaufträge (Gitterboxen) sind",
+    "production_lead_h": "Produktionsaufträge sind so viele Stunden nach Eingang fällig",
+    "production_qty_mean": "Produktionsaufträge: mittlere Stückzahl je Position",
+    "pick_racking_base": "Racking-Pick mit Stapler: Grundzeit", "pick_racking_per_unit": "Racking-Pick je Stück",
+    "pick_heavy_per_unit": "Schweres Teil zu zweit aufladen je Stück",
+    "depal_base": "Depalettieren: Grundzeit je Palette", "depal_per_unit": "Depalettieren je Stück",
+    "shelf_store": "Ablegen im Shelf (manuell)", "deliver_handover": "Übergabe der Gitterboxen an die Produktion",
     "hazmat_aisles": "Die letzten n Gänge sind Gefahrgut-Gänge",
     "oversize_nodes": "Positionen im Übergrößen-Bereich", "oversize_places_per_node": "Bodenplätze je Position",
     "oversize_volume": "Volumen je Übergrößen-Platz [Liter]", "oversize_dims": "Maße je Übergrößen-Platz [cm]",
@@ -38,7 +53,7 @@ COMMENTS = {
     "pack_per_line": "Packen je Position", "pack_drop": "Abgabe am Packplatz", "return_inspect": "Retoure prüfen",
     "pick_oversize": "Übergröße picken je Stück", "pack_oversize": "Zusatz-Packzeit je Übergrößen-Position",
     "noise": "Streuung der Zeiten (lognormal, sigma)",
-    "role": "Rolle", "count": "Anzahl Personen", "skills": "Aufgabenarten: pick, pack, putaway, return_check",
+    "role": "Rolle", "count": "Anzahl Personen", "skills": "Aufgabenarten: pick, pack, putaway, return_check, depalletize, putaway_shelf",
     "speed": "Gehgeschwindigkeit [m/s]", "start": "Startposition", "shift": "Schicht [von, bis] in Uhr",
     "putaway": "Einlagerung: random | nearest | same_sku | abc | full_turnover | full_turnover_dynamic",
     "dispatching": "Dispatching: fifo | nearest | edd | downstream_first | zone",
@@ -89,12 +104,12 @@ def apply_overrides(sc: Scenario, yaml_text: str) -> Scenario:
     return Scenario.model_validate(merge_dicts(sc.model_dump(mode="json"), over))
 
 
-def crew_from(sc: Scenario) -> tuple[int, int, int]:
-    """(pickers, drivers, packers) per shift: size of the first group of each role."""
+def crew_from(sc: Scenario) -> tuple[int, int, int, int]:
+    """(pickers, drivers, packers, receivers) per shift: size of the first group of each role."""
     first = {}
     for g in sc.workers:
         first.setdefault(g.role, g.count)
-    return first.get("picker", 0), first.get("driver", 0), first.get("packer", 0)
+    return first.get("picker", 0), first.get("driver", 0), first.get("packer", 0), first.get("receiver", 0)
 
 
 def list_scenarios() -> list[str]:
