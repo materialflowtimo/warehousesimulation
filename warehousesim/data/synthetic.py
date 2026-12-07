@@ -134,7 +134,7 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     delivered: dict[str, int] = {}
     for w in range(int(np.ceil(cfg.days / 7))):
         lo, hi = w * 7, min(cfg.days, (w + 1) * 7)
-        cum = orders[orders.ts < hi * DAY].groupby("sku").qty.sum()     # cumulative demand so far
+        cum = orders[orders.ts < (hi + 7) * DAY].groupby("sku").qty.sum()   # buy one week ahead (safety)
         n_deliv = 6
         arr = [(lo + rng.integers(0, 5)) * DAY + rng.uniform(6, 14) * 3600 for _ in range(n_deliv)]
         arr = [t for t in arr if t < cfg.days * DAY]
