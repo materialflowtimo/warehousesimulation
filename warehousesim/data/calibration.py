@@ -12,6 +12,11 @@ KIND_FIELDS = {
     "putaway": ["putaway_pickup", "putaway_store"],
     "pack": ["pack_base", "pack_per_line"],
     "return_check": ["return_inspect"],
+    "depalletize": ["depal_base", "depal_per_unit"],
+    "putaway_shelf": ["shelf_store"],
+    "pick_forklift": ["pick_racking_base", "pick_racking_per_unit"],
+    "pick_team": ["pick_heavy_per_unit"],
+    "deliver": ["deliver_handover"],
 }
 
 

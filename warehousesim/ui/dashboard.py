@@ -59,12 +59,13 @@ with st.sidebar:
                                  key=k("skus"))
     sc.seed = int(st.number_input("Seed", 1, 99999, base.seed, key=k("seed")))
     st.subheader("Personal je Schicht (Früh/Spät)")
-    p0, d0, k0 = crew_from(base)
+    p0, d0, k0, r0 = crew_from(base)
     pickers = st.slider("Kommissionierer", 1, max(10, p0), max(1, p0), key=k("pickers"))
     drivers = st.slider("Staplerfahrer", 1, max(5, d0), max(1, d0), key=k("drivers"))
     packers = st.slider("Packer", 1, max(8, k0), max(1, k0), key=k("packers"))
-    if (pickers, drivers, packers) != (max(1, p0), max(1, d0), max(1, k0)):     # only replace the crews if changed
-        sc = sc.with_staffing(pickers, drivers, packers)
+    receivers = st.slider("Wareneingang (Depalettieren/Shelf)", 1, max(6, r0), max(1, r0), key=k("receivers"))
+    if (pickers, drivers, packers, receivers) != (max(1, p0), max(1, d0), max(1, k0), max(1, r0)):   # only if changed
+        sc = sc.with_staffing(pickers, drivers, packers, receivers)
     sc.forklifts = st.slider("Stapler (Geräte)", 1, max(6, base.forklifts), base.forklifts, key=k("forklifts"))
     sc.aisle_capacity = st.slider("Personen je Gang (0 = unbegrenzt)", 0, max(4, base.aisle_capacity),
                                   base.aisle_capacity, key=k("aislecap"))

@@ -31,6 +31,20 @@ Es gibt zwei Ebenen:
 
 Reihenfolge: Datei → Regler → Erweitert-Überschreibungen.
 
+## Bereiche und Abläufe
+
+| Bereich | Technik | Aufgaben |
+|---|---|---|
+| **Racking** (große Regale, Palettenplätze) | Stapler + Fahrer | `putaway` (Palette), `pick_forklift`, `replenish` |
+| **Shelf** (kleine Plätze, manuell) | zu Fuß, Cart | `putaway_shelf`, `pick`, bei schweren Teilen `pick_team` (2 Personen + Trolley) |
+| Wareneingang (LKW) | Entladetore, Depal-Personal | Shelf-Artikel `depalletize` → Shelf; Racking-Artikel bleiben ungeöffnet auf der Palette → Racking |
+| Übergröße | Stapler | `pick_forklift` |
+| Auslagern **Kunde** | Packplätze | `pick` → `pack` → Versand zum Cut-off |
+| Auslagern **Produktion** | Gitterboxen + Stapler | Picks in Gitterbox gesammelt → `deliver` zur Produktion |
+
+Wichtige Parameter: `layout.racking_aisles`, `heavy_kg`, `trolleys`, `gitterboxen`, `forward_cover_days`,
+`workload.racking_share`, `workload.production_share`, Zeiten unter `times.*`.
+
 ## Experiment-Plan (Excel / CSV / TXT)
 
 Eine Zeile = ein Run, eine Spalte = ein Parameter. Vorlage: `experiments/plan_template.xlsx` (mit Hilfe-Blatt) oder
@@ -41,7 +55,7 @@ Eine Zeile = ein Run, eine Spalte = ein Parameter. Vorlage: `experiments/plan_te
 | `run` | Name des Runs |
 | `replications` / `seeds` | Wiederholungen (Seeds ab Basis-Seed) bzw. explizite Seeds `1,2,3` |
 | `base` | Szenario-Datei aus `scenarios/` als Ausgangspunkt (z. B. `quick`) |
-| `staffing` | Personal je Schicht `Kommissionierer/Fahrer/Packer`, z. B. `3/1/2` |
+| `staffing` | Personal je Schicht `Kommissionierer/Fahrer/Packer[/Wareneingang]`, z. B. `3/2/2` oder `3/2/2/1` |
 | `strategies.putaway` usw. | Strategie, mit Parametern: `batch(max_orders=3, interval_min=20)` |
 | jeder andere Pfad | beliebiger Parameter aus `baseline.yaml`: `layout.aisles`, `workload.oversize_share`, `times.pick_base`, `forklifts`, `disruptions.surge_factor` … |
 

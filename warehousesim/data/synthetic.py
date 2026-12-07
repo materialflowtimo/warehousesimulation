@@ -24,13 +24,18 @@ class SyntheticConfig(BaseModel):
     initial_cover_days: float = 12.0
     max_hu_volume: float = 1500.0       # litres, largest handling unit (pallet)
     oversize_share: float = 0.03        # share of SKUs that are oversize (long/bulky, own storage area)
+    racking_share: float = 0.12         # share of SKUs delivered on pallets that are NOT depalletized (-> Racking)
+    production_share: float = 0.15      # share of orders that are internal production orders (Gitterbox)
+    production_lead_h: float = 8.0      # production orders are due this long after arrival
+    production_qty_mean: float = 4.0    # production orders ask for more units per line
 
 
 @dataclass
 class Workload:
-    """skus: sku, unit_volume, abc, hazmat, length_cm, width_cm, height_cm, oversize | initial_stock: sku, qty |
+    """skus: sku, unit_volume, abc, hazmat, length_cm, width_cm, height_cm, oversize, weight_kg, racking |
+    initial_stock: sku, qty |
     deliveries: delivery_id, ts, sku, qty (one row = one handling unit) |
-    orders: order_id, ts, due_ts, sku, qty (one row = one line) |
+    orders: order_id, ts, due_ts, sku, qty, kind (customer|production; one row = one line) |
     returns: return_id, ts, sku, qty"""
     skus: pd.DataFrame
     initial_stock: pd.DataFrame
@@ -74,6 +79,10 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     k = int(oversize.sum())
     dl[oversize], dw[oversize], dh[oversize] = rng.uniform(160, 300, k), rng.uniform(60, 150, k), rng.uniform(40, 120, k)
     uv = (dl * dw * dh / 1000).round(2)                          # volume consistent with dimensions
+    racking = (rng.random(n) < cfg.racking_share) & ~oversize    # pallet goods: stay on the pallet in the Racking
+    dens = np.exp(rng.normal(np.log(0.3), 0.8, n))               # kg per litre
+    weight = np.clip(uv * dens, 0.05, 60.0).round(2)             # kg per unit
+    weight[racking] = np.clip(weight[racking], 5, 60)
     pop = 1.0 / np.arange(1, n + 1) ** 0.8
     rng.shuffle(pop)
     pop /= pop.sum()
@@ -86,30 +95,33 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     days = rng.choice(cfg.days, cfg.orders, p=weights)
     hours = rng.uniform(cfg.open_hour, cfg.close_hour, cfg.orders)
     ts = np.sort(days * DAY + hours * 3600)
+    production = rng.random(cfg.orders) < cfg.production_share
     cutoff = cfg.cutoff_hour * 3600
     day_of = np.floor(ts / DAY)
     tod = ts - day_of * DAY
     due = np.where(tod <= cutoff - cfg.order_before_cutoff_h * 3600,
                    day_of * DAY + cutoff, (day_of + 1) * DAY + cutoff)
+    due = np.where(production, ts + cfg.production_lead_h * 3600, due)
 
     rows = []
     for i in range(cfg.orders):
         k = int(min(8, 1 + rng.poisson(1.5)))
+        kind = "production" if production[i] else "customer"
         picks = rng.choice(n, k, replace=False, p=pop)
         for s in picks:
-            q = int(1 + rng.poisson(1.2))
+            q = int(1 + rng.poisson(cfg.production_qty_mean if production[i] else 1.2))
             q = max(1, min(q, int(cfg.max_hu_volume // uv[s])))
-            rows.append((f"O{i:06d}", ts[i], due[i], sku_ids[s], q))
-    orders = pd.DataFrame(rows, columns=["order_id", "ts", "due_ts", "sku", "qty"])
+            rows.append((f"O{i:06d}", ts[i], due[i], sku_ids[s], q, kind))
+    orders = pd.DataFrame(rows, columns=["order_id", "ts", "due_ts", "sku", "qty", "kind"])
 
     demand = orders.groupby("sku").qty.sum().reindex(sku_ids).fillna(0)
     per_day = demand / cfg.days
     rank = demand.rank(ascending=False, method="first")
     abc = np.where(rank <= 0.2 * n, "A", np.where(rank <= 0.5 * n, "B", "C"))
     skus = pd.DataFrame({"sku": sku_ids, "unit_volume": uv, "abc": abc,
-                         "hazmat": (np.random.default_rng(seed + 7).random(n) < 0.03) & ~oversize,
+                         "hazmat": (np.random.default_rng(seed + 7).random(n) < 0.03) & ~oversize & ~racking & (uv < 60),
                          "length_cm": dl.round(1), "width_cm": dw.round(1), "height_cm": dh.round(1),
-                         "oversize": oversize})
+                         "oversize": oversize, "weight_kg": weight, "racking": racking})
 
     init = np.ceil(per_day * cfg.initial_cover_days).astype(int)
     init[demand.values == 0] = 0

@@ -5,13 +5,13 @@
 ## Erwartete Dateien (CSV, Zeitstempel ISO, z. B. `2026-03-02 06:00:45`)
 | Datei | Spalten | Pflicht |
 |---|---|---|
-| `orders.csv` | order_id, created_at, promised_ship_at, sku, qty (eine Zeile je Position) | ja (promised_ship_at optional, sonst Cut-off-Regel) |
+| `orders.csv` | order_id, created_at, promised_ship_at, sku, qty [, order_type = customer|production] (eine Zeile je Position) | ja (promised_ship_at optional, sonst Cut-off-Regel) |
 | `receipts.csv` | delivery_id, arrived_at, sku, qty (eine Zeile je Ladeeinheit) | ja |
 | `returns.csv` | return_id, received_at, sku, qty | ja |
-| `articles.csv` | sku, unit_volume_l [, hazmat, length_cm, width_cm, height_cm, oversize] (ohne Maße: Würfel; ohne Flag: längste Seite >= 150 cm = übergroß) | ja |
+| `articles.csv` | sku, unit_volume_l [, hazmat, length_cm, width_cm, height_cm, oversize, weight_kg, racking] (ohne Maße: Würfel; ohne Flag: längste Seite >= 150 cm = übergroß; ohne `weight_kg`: nichts schwer; `racking`=Palette bleibt ungeöffnet im Racking) | ja |
 | `stock.csv` | sku, qty (Anfangsbestand) | nein |
 | `shipments.csv` | order_id, shipped_at (beobachteter Versand) | für Validierung |
-| `tasks.csv` | task_type (pick/putaway/pack/return_check/replenish), worker, started_at, finished_at | für Kalibrierung |
+| `tasks.csv` | task_type (pick/pick_team/pick_forklift/putaway/putaway_shelf/depalletize/pack/deliver/return_check/replenish), worker, started_at, finished_at | für Kalibrierung |
 | `putaways.csv` | key (`<delivery_id>:<zeilenindex>`), node | für Entscheidungs-Replay |
 
 Andere Spaltennamen: `import_wms(folder, mapping={"orders": {"ts": "Auftragseingang"}})`.

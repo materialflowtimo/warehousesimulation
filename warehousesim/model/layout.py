@@ -16,16 +16,18 @@ class LayoutConfig(BaseModel):
     positions: int = 25
     aisle_spacing: float = 4.0       # m between aisles
     position_spacing: float = 2.5    # m between nodes along an aisle
-    slot_types: dict[str, float] = {"S": 100.0, "M": 400.0, "L": 1600.0}   # volume in litres
-    slots_per_node: dict[str, int] = {"S": 20, "M": 14, "L": 6}            # 40 per node
+    racking_aisles: int = 3          # first n aisles: Racking (big shelves, pallets, forklift + driver)
+    racking_slots_per_node: int = 20  # pallet positions per node
+    shelf_slots_per_node: dict[str, int] = {"S": 28, "M": 21}   # Shelves (small, manual), per node
+    slot_types: dict[str, float] = {"S": 100.0, "M": 400.0, "R": 1600.0}   # volume in litres
     slot_dims: dict[str, tuple[float, float, float]] = {      # cm, usable size of one slot
-        "S": (60, 40, 40), "M": (100, 60, 66), "L": (120, 80, 160)}
+        "S": (60, 40, 40), "M": (100, 60, 66), "R": (120, 80, 160)}
+    hazmat_aisles: int = 1           # last n aisles (shelf type) are hazmat-only
     oversize_nodes: int = 8          # floor-storage area for oversize goods (0 = none)
     oversize_places_per_node: int = 6
     oversize_volume: float = 24000.0  # litres per floor place
     oversize_dims: tuple[float, float, float] = (400, 200, 300)
-    reserve_above: float = 400.0     # slots bigger than this are 'reserve' (pallet) slots, rest 'forward' (pick)
-    hazmat_aisles: int = 1           # last N aisles are hazmat-only
+    prod_distance: float = 150.0     # m from the Gitterbox staging to the production hand-over point
 
 
 class Layout:
@@ -36,14 +38,17 @@ class Layout:
         g = nx.Graph()
         meta: dict[str, dict] = {}
 
-        def add(name, x, y, zone, aisle=-1, pos=-1):
+        def add(name, x, y, zone, aisle=-1, pos=-1, area=""):
             g.add_node(name)
-            meta[name] = dict(x=x, y=y, zone=zone, aisle=aisle, pos=pos)
+            meta[name] = dict(x=x, y=y, zone=zone, aisle=aisle, pos=pos, area=area)
 
-        def edge(a, b):
+        def edge(a, b, w=None):
             ma, mb = meta[a], meta[b]
-            g.add_edge(a, b, w=math.hypot(ma["x"] - mb["x"], ma["y"] - mb["y"]))
+            g.add_edge(a, b, w=w if w is not None else math.hypot(ma["x"] - mb["x"], ma["y"] - mb["y"]))
 
+        if cfg.aisles - cfg.racking_aisles - cfg.hazmat_aisles < 1:
+            raise ValueError("layout needs at least one non-hazmat shelf aisle: "
+                             "aisles > racking_aisles + hazmat_aisles")
         ps, asp = cfg.position_spacing, cfg.aisle_spacing
         y_back = cfg.positions * ps + 3.0
         for a in range(cfg.aisles):
@@ -51,7 +56,7 @@ class Layout:
             add(f"FX{a}", x, -4.0, "crossaisle")
             add(f"BX{a}", x, y_back, "crossaisle")
             for p in range(cfg.positions):
-                add(f"A{a}_{p}", x, p * ps, "storage", a, p)
+                add(f"A{a}_{p}", x, p * ps, "storage", a, p, "racking" if a < cfg.racking_aisles else "shelf")
                 if p:
                     edge(f"A{a}_{p-1}", f"A{a}_{p}")
             edge(f"FX{a}", f"A{a}_0")
@@ -71,8 +76,13 @@ class Layout:
                 edge(prev, name)
             prev = name
 
+        add("GB", width * 0.5, -28.0, "gitterbox")                      # Gitterbox staging for production orders
+        edge("GB", "PACK")
+        edge("GB", "OUT")
+        add("PROD", width * 0.5, -46.0, "production")                   # hand-over point at the production
+        edge("GB", "PROD", w=cfg.prod_distance)
         for i in range(cfg.oversize_nodes):                    # oversize area right of the returns dock
-            add(f"OV{i}", width + 10.0 + 6.0 * i, -16.0, "oversize")
+            add(f"OV{i}", width + 10.0 + 6.0 * i, -16.0, "oversize", area="oversize")
             edge("RET" if i == 0 else f"OV{i-1}", f"OV{i}")
 
         self.graph = g
@@ -88,31 +98,35 @@ class Layout:
         self.aisle_of = np.array([meta[nm]["aisle"] for nm in self.names])
         self.pos_of = np.array([meta[nm]["pos"] for nm in self.names])
 
-        node_i, vol, typ, dims = [], [], [], []
+        node_i, vol, typ, dims, area = [], [], [], [], []
         for nm in self.names:
-            if meta[nm]["zone"] != "storage":
-                continue
-            for t, cnt in cfg.slots_per_node.items():
-                node_i += [self.index[nm]] * cnt
-                vol += [cfg.slot_types[t]] * cnt
-                dims += [sorted(cfg.slot_dims[t], reverse=True)] * cnt
-                typ += [t] * cnt
-        for nm in self.names:
-            if meta[nm]["zone"] == "oversize":
+            m = meta[nm]
+            if m["zone"] == "storage":
+                spec = ({"R": cfg.racking_slots_per_node} if m["area"] == "racking" else cfg.shelf_slots_per_node)
+                for t, cnt in spec.items():
+                    node_i += [self.index[nm]] * cnt
+                    vol += [cfg.slot_types[t]] * cnt
+                    typ += [t] * cnt
+                    dims += [sorted(cfg.slot_dims[t], reverse=True)] * cnt
+                    area += [m["area"]] * cnt
+            elif m["zone"] == "oversize":
                 node_i += [self.index[nm]] * cfg.oversize_places_per_node
                 vol += [cfg.oversize_volume] * cfg.oversize_places_per_node
                 typ += ["O"] * cfg.oversize_places_per_node
                 dims += [sorted(cfg.oversize_dims, reverse=True)] * cfg.oversize_places_per_node
+                area += ["oversize"] * cfg.oversize_places_per_node
         self.slot_dims = np.array(dims, dtype=float)
-        self.slot_oversize = np.array(typ) == "O"
+        self.slot_area = np.array(area)
+        self.slot_oversize = self.slot_area == "oversize"
         self.slot_node = np.array(node_i, dtype=int)
         self.slot_vol = np.array(vol, dtype=float)
         self.slot_type = np.array(typ)
         self.n_slots = len(vol)
-        self.slot_reserve = self.slot_vol > cfg.reserve_above
+        self.slot_reserve = self.slot_area == "racking"       # racking = reserve, shelf = forward
         self.slot_hazmat = self.aisle_of[self.slot_node] >= cfg.aisles - cfg.hazmat_aisles
 
         self.IN, self.PACK = self.index["IN"], self.index["PACK"]
+        self.GB, self.PROD = self.index["GB"], self.index["PROD"]
         self.OUT, self.RET = self.index["OUT"], self.index["RET"]
 
     def dist(self, a: int, b: int) -> float:

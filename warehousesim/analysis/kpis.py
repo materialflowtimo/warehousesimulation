@@ -10,6 +10,8 @@ def order_table(ev: pd.DataFrame) -> pd.DataFrame:
     first = lambda name: o[o.event == name].groupby("order_id").ts.min()  # noqa: E731
     t = pd.DataFrame({"arrived": first("order_arrived"), "released": first("order_released"),
                       "packed": first("packed"), "shipped": first("shipped")})
+    kind = o[o.event == "order_arrived"].set_index("order_id")["info"].str.extract(r"kind=(\w+)")[0]
+    t["kind"] = kind.reindex(t.index).fillna("customer")
     ship = o[o.event == "shipped"].set_index("order_id")["info"]
     t["on_time"] = ship.eq("on_time").reindex(t.index)
     t["lead_h"] = (t.shipped - t.arrived) / 3600
@@ -47,10 +49,17 @@ def kpis(ev: pd.DataFrame, horizon: float) -> dict:
         "walked_km_total": float(wt.walked_km.sum()),
         "aisle_wait_h_total": float(ev[ev.event == "aisle_wait"].duration.sum() / 3600),
         "pack_wait_h_total": float(ev[ev.event == "pack_wait"].duration.sum() / 3600),
-        "oversize_picks": int(((ev.event == "task_end") & (ev["info"] == "pick_oversize")).sum()),
+        "forklift_picks": int(((ev.event == "task_end") & (ev["info"] == "pick_forklift")).sum()),
+        "team_picks": int(((ev.event == "task_end") & (ev["info"] == "pick_team")).sum()),
+        "depalletized": int((ev.event == "depalletized").sum()),
+        "gb_wait_orders": int((ev.event == "gb_wait").sum()),
         "replenishments": int((ev.event == "replenished").sum()),
         "replenish_blocked": int((ev.event == "replenish_blocked").sum()),
     }
+    for kind, g in done.groupby("kind"):
+        k[f"orders_{kind}"] = int(len(g))
+        k[f"on_time_rate_{kind}"] = float(g.on_time.astype(float).mean())
+        k[f"lead_time_h_mean_{kind}"] = float(g.lead_h.mean())
     for role, g in wt.groupby("role"):
         k[f"util_{role}"] = float(g.utilization.mean())
         k[f"walked_km_{role}"] = float(g.walked_km.sum())
