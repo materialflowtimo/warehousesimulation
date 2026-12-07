@@ -242,9 +242,12 @@ class Warehouse:
             maxq = max(1, int(self.sc.workload.max_hu_volume // uv))
             if self.area[sku] == "shelf":              # a pick face on the Shelf, the rest as pallets in the Racking
                 fwd = min(int(qty), max(1, int(fmax // uv)))
-                if self.hazmat.get(sku):               # hazmat: everything in the hazmat shelves
-                    fwd = int(qty)
                 parts, rem = [(fwd, "forward")], int(qty) - fwd
+                if self.hazmat.get(sku):               # hazmat: everything in the hazmat shelves (in shelf-sized portions)
+                    while rem > 0:
+                        c = min(rem, max(1, int(fmax // uv)))
+                        parts.append((c, "forward"))
+                        rem -= c
             else:
                 parts, rem = [], int(qty)
             while rem > 0:
