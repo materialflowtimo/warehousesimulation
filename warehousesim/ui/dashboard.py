@@ -140,8 +140,9 @@ with tab_kpi:
     st.dataframe(wt.round(3))
 
 with tab_anim:
-    st.caption("Farbe der Regale = Füllgrad. Punkte = Mitarbeiter (blau: Kommissionieren, orange: Einlagern, "
-               "grün: Packen, lila: Retoure, grau: frei).")
+    st.caption("Farbe der Regale = Füllgrad (die ersten Gänge = Racking, Rest = Shelf). Punkte = Mitarbeiter: blau "
+               "Kommissionieren, rot Stapler-Pick, violett Team-Pick, türkis Depalettieren, orange Einlagern, grün "
+               "Packen, dunkelrot Gitterboxen zur Produktion, lila Retoure, grau frei.")
     c = st.columns(4)
     day = c[0].number_input("Tag", 0, days + 1, min(1, days))
     start_h = c[1].slider("Start (Uhr)", 0.0, 23.5, 8.0, 0.5)
