@@ -243,4 +243,6 @@ Artikelgrößen: je Artikel Länge/Breite/Höhe (Volumen daraus abgeleitet); Lag
   - **Auslagern:** Kundenaufträge → packen → Versand zum Cut-off. **Produktionsaufträge** (`kind=production`) werden in **Gitterboxen** gesammelt (Ressource `gitterboxen`, Wartezeit `gb_wait`) und per Stapler zur Produktion gefahren (`deliver`, `layout.prod_distance`).
   - KPIs je Auftragsart (`on_time_rate_production`, `lead_time_h_mean_customer` …), Team-/Stapler-Picks, Depalettierungen.
 
+- [x] Phase 7: Zweites Raster – Wegraster (Laufpunkte) + Fach-Raster (ein Knoten je Regalfach, links/rechts), Zugriff nur von definierten Zugangs-Wegpunkten (`access_span`, `bay_offset`).
+
 Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Trolley/Gitterbox ohne Wege (nur Anzahl), Depalettierplatz unbegrenzt (nur Personal), Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).

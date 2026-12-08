@@ -96,7 +96,9 @@ class ReplayPutaway(_Fit):
         if node is not None:
             idx, waste = self._cands(sim, hu)
             if idx.size:
-                m = sim.layout.slot_node[idx] == node
+                lay = sim.layout
+                m = np.array([n == node or node in [x for x, _ in lay.bay_access.get(n, [])]
+                              for n in lay.slot_node[idx]])           # a walkway node also matches its bays
                 if m.any():
                     return int(idx[m][np.argmin(waste[m])])
         return self.fallback.choose(sim, hu)
