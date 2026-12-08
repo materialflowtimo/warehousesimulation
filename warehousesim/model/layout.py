@@ -1,4 +1,6 @@
-"""Warehouse layout: a walkable graph with zones plus storage slots attached to nodes."""
+"""Warehouse layout: two grids. The **walkway grid** (aisle nodes A{a}_{p}, cross aisles, halls) is where people
+and forklifts move. The **bay grid** (B{a}_{p}{L|R}, one node per shelf bay / Fach) holds the storage slots; a bay
+is a leaf that can only be entered from its access nodes on the walkway grid."""
 from __future__ import annotations
 
 import math
@@ -17,8 +19,12 @@ class LayoutConfig(BaseModel):
     aisle_spacing: float = 4.0       # m between aisles
     position_spacing: float = 2.5    # m between nodes along an aisle
     racking_aisles: int = 3          # first n aisles: Racking (big shelves, pallets, forklift + driver)
-    racking_slots_per_node: int = 20  # pallet positions per node
-    shelf_slots_per_node: dict[str, int] = {"S": 28, "M": 21}   # Shelves (small, manual), per node
+    racking_slots_per_bay: int = 10   # pallet positions per Racking bay (Fach)
+    shelf_slots_per_bay: dict[str, int] = {"S": 14, "M": 10}    # Shelf slots (small, manual) per bay
+    bay_sides: int = 2               # bays per walkway node: 2 = left and right of the aisle, 1 = one side
+    bay_offset: float = 1.2          # m from the walkway to the bay (reach distance)
+    access_span: int = 0             # a bay can be reached from the walkway node in front of it and this many
+                                     # neighbours along the aisle on each side (0 = only straight in front)
     slot_types: dict[str, float] = {"S": 100.0, "M": 400.0, "R": 1600.0}   # volume in litres
     slot_dims: dict[str, tuple[float, float, float]] = {      # cm, usable size of one slot
         "S": (60, 40, 40), "M": (100, 60, 66), "R": (120, 80, 160)}
@@ -56,7 +62,7 @@ class Layout:
             add(f"FX{a}", x, -4.0, "crossaisle")
             add(f"BX{a}", x, y_back, "crossaisle")
             for p in range(cfg.positions):
-                add(f"A{a}_{p}", x, p * ps, "storage", a, p, "racking" if a < cfg.racking_aisles else "shelf")
+                add(f"A{a}_{p}", x, p * ps, "aisle", a, p, "racking" if a < cfg.racking_aisles else "shelf")
                 if p:
                     edge(f"A{a}_{p-1}", f"A{a}_{p}")
             edge(f"FX{a}", f"A{a}_0")
@@ -85,15 +91,42 @@ class Layout:
             add(f"OV{i}", width + 10.0 + 6.0 * i, -16.0, "oversize", area="oversize")
             edge("RET" if i == 0 else f"OV{i-1}", f"OV{i}")
 
-        self.graph = g
-        self.names: list[str] = list(g.nodes)
-        self.index = {n: i for i, n in enumerate(self.names)}
-        self.meta = meta
-        n = len(self.names)
-        self.D = np.zeros((n, n))
+        # --- walkway grid: all-pairs distances; then the bay grid hangs off it as leaves
+        walk = list(g.nodes)
+        wi = {nm: i for i, nm in enumerate(walk)}
+        Dw = np.zeros((len(walk), len(walk)))
         for src, dd in nx.all_pairs_dijkstra_path_length(g, weight="w"):
             for dst, d in dd.items():
-                self.D[self.index[src], self.index[dst]] = d
+                Dw[wi[src], wi[dst]] = d
+        sides = [-1, 1][: max(1, min(2, cfg.bay_sides))] if cfg.bay_sides >= 2 else [-1]
+        bay_access: dict[str, list[tuple[str, float]]] = {}
+        for a in range(cfg.aisles):
+            for p in range(cfg.positions):
+                for sd in sides:
+                    nm = f"B{a}_{p}{'L' if sd < 0 else 'R'}"
+                    x0 = meta[f"A{a}_{p}"]["x"]
+                    add(nm, x0 + sd * cfg.bay_offset, p * ps, "storage", a, p, meta[f"A{a}_{p}"]["area"])
+                    acc = []
+                    for q in range(max(0, p - cfg.access_span), min(cfg.positions, p + cfg.access_span + 1)):
+                        edge(f"A{a}_{q}", nm)
+                        acc.append((f"A{a}_{q}", g[f"A{a}_{q}"][nm]["w"]))
+                    bay_access[nm] = acc
+        self.walk_graph = g.copy()                           # before the bays are added
+        self.graph = g
+        self.names: list[str] = list(g.nodes)                # walkway nodes first, then bays
+        self.index = {n: i for i, n in enumerate(self.names)}
+        self.meta = meta
+        n, nw = len(self.names), len(walk)
+        self.D = np.zeros((n, n))
+        self.D[:nw, :nw] = Dw
+        self.bay_access = {self.index[b]: [(self.index[a], w) for a, w in acc] for b, acc in bay_access.items()}
+        for b, acc in self.bay_access.items():               # walkway -> bay
+            col = np.min([Dw[:, a] + w for a, w in acc], axis=0)
+            self.D[:nw, b] = col
+            self.D[b, :nw] = col
+        for b1, acc in self.bay_access.items():              # bay -> bay (always via the walkway)
+            self.D[b1, nw:] = np.min([w + self.D[a, nw:] for a, w in acc], axis=0)
+        np.fill_diagonal(self.D, 0.0)
         self.xy = np.array([[meta[nm]["x"], meta[nm]["y"]] for nm in self.names])
         self.aisle_of = np.array([meta[nm]["aisle"] for nm in self.names])
         self.pos_of = np.array([meta[nm]["pos"] for nm in self.names])
@@ -102,7 +135,7 @@ class Layout:
         for nm in self.names:
             m = meta[nm]
             if m["zone"] == "storage":
-                spec = ({"R": cfg.racking_slots_per_node} if m["area"] == "racking" else cfg.shelf_slots_per_node)
+                spec = ({"R": cfg.racking_slots_per_bay} if m["area"] == "racking" else cfg.shelf_slots_per_bay)
                 for t, cnt in spec.items():
                     node_i += [self.index[nm]] * cnt
                     vol += [cfg.slot_types[t]] * cnt
@@ -132,10 +165,26 @@ class Layout:
     def dist(self, a: int, b: int) -> float:
         return float(self.D[a, b])
 
+    def access_node(self, src: int, bay: int) -> int:
+        """Walkway node from which `bay` is reached fastest when coming from `src`."""
+        acc = self.bay_access[bay]
+        return min(acc, key=lambda aw: self.D[src, aw[0]] + aw[1])[0]
+
     @lru_cache(maxsize=200_000)  # noqa: B019
     def path(self, a: int, b: int) -> tuple[int, ...]:
-        p = nx.shortest_path(self.graph, self.names[a], self.names[b], weight="w")
-        return tuple(self.index[x] for x in p)
+        """Node sequence from a to b. Bays are only entered/left via an access node."""
+        head, tail, s, t = (), (), a, b
+        if a in self.bay_access:
+            s = min(self.bay_access[a], key=lambda aw: aw[1] + self.D[aw[0], b if b not in self.bay_access else self.access_node(a, b)])[0]
+            head = (a,)
+        if b in self.bay_access:
+            t = self.access_node(s, b)
+            tail = (b,)
+        if s == t:
+            mid = (s,)
+        else:
+            mid = tuple(self.index[x] for x in nx.shortest_path(self.walk_graph, self.names[s], self.names[t], weight="w"))
+        return head + mid + tail
 
     def nodes_df(self) -> pd.DataFrame:
         return pd.DataFrame(

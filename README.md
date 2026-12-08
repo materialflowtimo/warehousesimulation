@@ -42,6 +42,11 @@ Reihenfolge: Datei → Regler → Erweitert-Überschreibungen.
 | Auslagern **Kunde** | Packplätze | `pick` → `pack` → Versand zum Cut-off |
 | Auslagern **Produktion** | Gitterboxen + Stapler | Picks in Gitterbox gesammelt → `deliver` zur Produktion |
 
+**Zwei Raster:** Das *Wegraster* (Gangpunkte `A3_10`, Quergänge, Hallen) ist das, worauf Menschen und Stapler laufen. Das
+*Fach-Raster* (`B3_10L` / `B3_10R` = links/rechts vom Gang) hat einen Knoten je Regalfach, dort liegen die Lagerplätze.
+Ein Fach ist ein Blatt: man erreicht es nur über seine Zugangs-Wegpunkte (`layout.access_span`: 0 = nur direkt davor,
+1 = auch die Nachbarpunkte), plus Greifweg `layout.bay_offset`. Wege, Entfernungen und Gangstau laufen über das Wegraster.
+
 Wichtige Parameter: `layout.racking_aisles`, `heavy_kg`, `trolleys`, `gitterboxen`, `forward_cover_days`,
 `workload.racking_share`, `workload.production_share`, Zeiten unter `times.*`.
 

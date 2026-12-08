@@ -7,11 +7,14 @@ layout:
   aisle_spacing: 4.0  # Abstand der Gänge [m]
   position_spacing: 2.5  # Abstand der Positionen im Gang [m]
   racking_aisles: 3  # Die ersten n Gänge sind Racking (große Regale, Stapler + Fahrer)
-  racking_slots_per_node: 20  # Palettenplätze je Position im Racking
-  # Shelf-Plätze (klein, manuell) je Position und Typ
-  shelf_slots_per_node:
-    S: 28
-    M: 21
+  racking_slots_per_bay: 10  # Palettenplätze je Racking-Fach (Bay)
+  # Shelf-Plätze (klein, manuell) je Fach und Typ
+  shelf_slots_per_bay:
+    S: 14
+    M: 10
+  bay_sides: 2  # Fächer je Wegpunkt: 2 = links und rechts vom Gang, 1 = nur eine Seite
+  bay_offset: 1.2  # Abstand Fach zum Weg [m] (Greifweg)
+  access_span: 0  # Ein Fach ist vom Wegpunkt davor und so vielen Nachbarpunkten je Seite erreichbar (0 = nur direkt davor)
   # Volumen je Platztyp [Liter]
   slot_types:
     S: 100.0
