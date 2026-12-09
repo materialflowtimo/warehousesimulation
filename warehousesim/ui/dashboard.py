@@ -669,9 +669,9 @@ with tab_anim:
             st.info(f"Selected image coordinate: ({selected_xy[0]}, {selected_xy[1]})")
 
         if method == "Shelf row":
-            shelf_columns = sorted({layout.meta[n]["column"] + 1 for n in shelf_candidates})
+            shelf_columns = sorted({layout.meta[n]["aisle"] + 1 for n in shelf_candidates})
             column = st.selectbox("Shelf aisle", shelf_columns)
-            nodes = [n for n in shelf_candidates if layout.meta[n]["column"] + 1 == column]
+            nodes = [n for n in shelf_candidates if layout.meta[n]["aisle"] + 1 == column]
             nodes = sorted(nodes, key=lambda n: layout.meta[n]["pos"])
             start_x = st.number_input("Start X", min_value=0.0, max_value=3370.0,
                                       value=float(st.session_state.get("cal_start", (nodes[0], (0.0, 0.0)))[1][0]),
