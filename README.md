@@ -1,70 +1,75 @@
-# Warehouse Simulation
+# Warehouse-Simulation
 
-Discrete-event warehouse simulation (Python + SimPy). Plan and status: `PLAN.md`.
+Ereignisdiskrete Lagersimulation (Python + SimPy). Plan und Status: `PLAN.md`.
 
 ```bash
 pip install -e ".[dev]"
-streamlit run warehousesim/ui/dashboard.py                                # Dashboard (parameters, 2D view, KPIs, comparison, inspection)
-python -m warehousesim run scenarios/baseline.yaml --out runs/baseline   # CLI run (one month, 10k orders)
-python -m warehousesim sweep experiments/putaway_turnover.yaml           # Strategy comparison with confidence intervals
-python -m warehousesim real examples/fake_real --calibrate               # Import/validate real data
+streamlit run warehousesim/ui/dashboard.py                                # Dashboard (2D-Ansicht, KPIs, Vergleich, Inspektion)
+python -m warehousesim run scenarios/baseline.yaml --out runs/baseline   # CLI-Lauf (Monat, 10k Aufträge)
+python -m warehousesim sweep experiments/putaway_turnover.yaml           # Strategievergleich mit Konfidenzintervallen
+python -m warehousesim real examples/fake_real --calibrate               # Realdaten importieren/validieren
 pytest
 ```
 
-## Changing parameters
+## Parameter ändern
 
-There are two levels:
+Es gibt zwei Ebenen:
 
-1. **Default values in files** – `scenarios/*.yaml`. `baseline.yaml` contains *all* parameters with their default
-   values and comments (`python -m warehousesim dump` prints the same list). Create your own variants as a new file
-   that contains only the changes:
+1. **Standardwerte in Dateien** – `scenarios/*.yaml`. `baseline.yaml` enthält *alle* Parameter mit Standardwert und
+   Kommentaren (`python -m warehousesim dump` gibt dieselbe Liste aus). Eigene Varianten als neue Datei, die nur
+   Änderungen enthält:
    ```yaml
    extends: baseline.yaml
    name: viel_uebergroesse
    workload: {oversize_share: 0.08}
    layout: {oversize_nodes: 12}
    ```
-   Typos in keys are reported as errors. The dashboard loads the selected file on startup.
-2. **In the dashboard** – the controls in the **"Parameters"** tab start with the values from the file. Under
-   **"Advanced (YAML)"** you can override any parameter (enter only the changed keys), view or download the complete
-   current configuration, or store it as a new scenario file via **"Save"**.
+   Tippfehler in Schlüsseln werden als Fehler gemeldet. Das Dashboard lädt die gewählte Datei beim Start.
+2. **Im Dashboard** – Regler in der Seitenleiste starten mit den Werten der Datei. Unter **„Erweitert (YAML)“**
+   kannst du jeden beliebigen Parameter überschreiben (nur die geänderten Schlüssel eintragen), die vollständige
+   aktuelle Konfiguration ansehen, herunterladen oder per **„Speichern“** als neue Szenario-Datei ablegen.
 
-Order of precedence: file → "Parameters" tab → Advanced overrides.
+Reihenfolge: Datei → Regler → Erweitert-Überschreibungen.
 
-## Areas and processes
+## Bereiche und Abläufe
 
-| Area | Equipment | Tasks |
+| Bereich | Technik | Aufgaben |
 |---|---|---|
-| **Racking** (large racks, pallet slots) | Forklift + driver | `putaway` (pallet), `pick_forklift`, `replenish` |
-| **Shelf** (small slots, manual) | On foot, cart | `putaway_shelf`, `pick`, for heavy parts `pick_team` (2 people + trolley) |
-| Goods receiving (truck) | Unloading docks, depalletizing staff | Shelf articles `depalletize` → Shelf; Racking articles stay unopened on the pallet → Racking |
-| Oversize | Forklift | `pick_forklift` |
-| Outbound **customer** | Pack stations | `pick` → `pack` → shipping at the Cut-off |
-| Outbound **production** | Gitterboxen (wire-mesh boxes) + forklift | Picks collected in a Gitterbox → `deliver` to production |
+| **Racking** (große Regale, Palettenplätze) | Stapler + Fahrer | `putaway` (Palette), `pick_forklift`, `replenish` |
+| **Shelf** (kleine Plätze, manuell) | zu Fuß, Cart | `putaway_shelf`, `pick`, bei schweren Teilen `pick_team` (2 Personen + Trolley) |
+| Wareneingang (LKW) | Entladetore, Depal-Personal | Shelf-Artikel `depalletize` → Shelf; Racking-Artikel bleiben ungeöffnet auf der Palette → Racking |
+| Übergröße | Stapler | `pick_forklift` |
+| Auslagern **Kunde** | Packplätze | `pick` → `pack` → Versand zum Cut-off |
+| Auslagern **Produktion** | Gitterboxen + Stapler | Picks in Gitterbox gesammelt → `deliver` zur Produktion |
 
-Key parameters: `layout.racking_aisles`, `heavy_kg`, `trolleys`, `gitterboxen`, `forward_cover_days`,
-`workload.racking_share`, `workload.production_share`, times under `times.*`.
+**Zwei Raster:** Das *Wegraster* (Gangpunkte `A3_10`, Quergänge, Hallen) ist das, worauf Menschen und Stapler laufen. Das
+*Fach-Raster* (`B3_10L` / `B3_10R` = links/rechts vom Gang) hat einen Knoten je Regalfach, dort liegen die Lagerplätze.
+Ein Fach ist ein Blatt: man erreicht es nur über seine Zugangs-Wegpunkte (`layout.access_span`: 0 = nur direkt davor,
+1 = auch die Nachbarpunkte), plus Greifweg `layout.bay_offset`. Wege, Entfernungen und Gangstau laufen über das Wegraster.
 
-## Experiment plan (Excel / CSV / TXT)
+Wichtige Parameter: `layout.racking_aisles`, `heavy_kg`, `trolleys`, `gitterboxen`, `forward_cover_days`,
+`workload.racking_share`, `workload.production_share`, Zeiten unter `times.*`.
 
-One row = one run, one column = one parameter. Template: `experiments/plan_template.xlsx` (with a "Help" sheet) or
-`.csv`; download it from the dashboard under **"Experiments"** and upload it again there.
+## Experiment-Plan (Excel / CSV / TXT)
 
-| Column | Meaning |
+Eine Zeile = ein Run, eine Spalte = ein Parameter. Vorlage: `experiments/plan_template.xlsx` (mit Hilfe-Blatt) oder
+`.csv`; im Dashboard unter **„Experimente“** herunterladen und wieder hochladen.
+
+| Spalte | Bedeutung |
 |---|---|
-| `run` | Name of the run |
-| `replications` / `seeds` | Replications (seeds counted up from the base seed) or explicit seeds `1,2,3` |
-| `base` | Scenario file from `scenarios/` as the starting point (e.g. `quick`) |
-| `staffing` | Staff per shift `pickers/drivers/packers[/goods receiving]`, e.g. `3/2/2` or `3/2/2/1` |
-| `strategies.putaway` etc. | Strategy, with parameters: `batch(max_orders=3, interval_min=20)` |
-| any other path | any parameter from `baseline.yaml`: `layout.aisles`, `workload.oversize_share`, `times.pick_base`, `forklifts`, `disruptions.surge_factor` … |
+| `run` | Name des Runs |
+| `replications` / `seeds` | Wiederholungen (Seeds ab Basis-Seed) bzw. explizite Seeds `1,2,3` |
+| `base` | Szenario-Datei aus `scenarios/` als Ausgangspunkt (z. B. `quick`) |
+| `staffing` | Personal je Schicht `Kommissionierer/Fahrer/Packer[/Wareneingang]`, z. B. `3/2/2` oder `3/2/2/1` |
+| `strategies.putaway` usw. | Strategie, mit Parametern: `batch(max_orders=3, interval_min=20)` |
+| jeder andere Pfad | beliebiger Parameter aus `baseline.yaml`: `layout.aisles`, `workload.oversize_share`, `times.pick_base`, `forklifts`, `disruptions.surge_factor` … |
 
-Empty cell = value from the base. Errors (unknown column/strategy, invalid value) are reported with the row number
-before the start. All runs execute one after another; result: summary (mean ± 95 % CI for replications),
-individual runs, download as Excel/CSV.
+Leere Zelle = Wert der Basis. Fehler (unbekannte Spalte/Strategie, falscher Wert) werden vor dem Start mit
+Zeilennummer gemeldet. Alle Runs laufen nacheinander; Ergebnis: Zusammenfassung (Mittel ± 95-%-KI bei Wiederholungen),
+Einzelläufe, Download als Excel/CSV.
 
 ```bash
-python -m warehousesim experiments plan.xlsx --out runs/exp1            # sequentially
+python -m warehousesim experiments plan.xlsx --out runs/exp1            # nacheinander
 python -m warehousesim experiments plan.xlsx --out runs/exp1 --parallel 4
-python -m warehousesim experiments x --template                         # generate template
+python -m warehousesim experiments x --template                         # Vorlage erzeugen
 ```

@@ -960,8 +960,8 @@ with tab_lay:
         sx += [layout.xy[ia, 0], layout.xy[ib, 0], None]
         sy += [layout.xy[ia, 1], layout.xy[ib, 1], None]
     fig = go.Figure([go.Scatter(x=sx, y=sy, mode="lines", line=dict(color="#bbb", width=1), hoverinfo="skip"),
-                     go.Scatter(x=nd.x, y=nd.y, mode="markers+text", text=[n if z not in ("storage", "crossaisle") else "" for n, z in zip(nd.name, nd.zone)],
-                                textposition="top center", marker=dict(size=6, color=["#257de0" if z == "storage" else "#e8710a" for z in nd.zone]),
+                     go.Scatter(x=nd.x, y=nd.y, mode="markers+text", text=[n if z not in ("storage", "aisle", "crossaisle") else "" for n, z in zip(nd.name, nd.zone)],
+                                textposition="top center", marker=dict(size=6, color=["#257de0" if z == "storage" else "#9aa0a6" if z in ("aisle", "crossaisle") else "#e8710a" for z in nd.zone]),
                                 hovertext=nd.name)])
     fig.update_layout(height=560, showlegend=False, yaxis=dict(autorange="reversed", scaleanchor="x"), margin=dict(l=0, r=0, t=10, b=0))
     c = st.columns(4)
