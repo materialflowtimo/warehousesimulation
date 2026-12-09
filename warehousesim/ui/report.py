@@ -78,7 +78,7 @@ def build(outdir: str):
              for i in range(len(lay.names))]
     edges_xy = [[round(float(lay.xy[lay.index[a], 1]), 1), round(float(lay.xy[lay.index[a], 0]), 1),
                  round(float(lay.xy[lay.index[b], 1]), 1), round(float(lay.xy[lay.index[b], 0]), 1)]
-                for a, b in lay.graph.edges]
+                for a, b in lay.graph.edges if "storage" not in (lay.meta[a]["zone"], lay.meta[b]["zone"])]
 
     # strategy comparison on identical workload + seed
     rows = []
