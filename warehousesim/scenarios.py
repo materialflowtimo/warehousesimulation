@@ -26,12 +26,15 @@ def load_yaml_dict(path: str | Path) -> dict:
 
 
 def _baseline_layout() -> LayoutConfig:
-    return LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
-                        shelf_slots_per_node={"S": 0, "M": 1}, hazmat_aisles=0, oversize_nodes=0)
+    return LayoutConfig(aisles=10, positions=25, racking_aisles=3,
+                        racking_slots_per_bay=10,
+                        shelf_slots_per_bay={"S": 14, "M": 10},
+                        bay_sides=2, bay_offset=1.2, access_span=0,
+                        hazmat_aisles=1, oversize_nodes=8)
 
 
 def _baseline_workload() -> SyntheticConfig:
-    return SyntheticConfig(oversize_share=0.0, racking_share=0.0)
+    return SyntheticConfig(oversize_share=0.03, racking_share=0.12)
 
 
 class WorkerGroup(BaseModel):
