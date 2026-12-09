@@ -1,4 +1,4 @@
-# Schnelles Szenario: eine Woche, 2.000 Aufträge (alles andere wie baseline.yaml)
+# Quick scenario: one week, 2,000 orders (everything else as in baseline.yaml)
 extends: baseline.yaml
 name: quick
 workload: {days: 7, orders: 2000}

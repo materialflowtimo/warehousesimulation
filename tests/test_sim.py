@@ -4,17 +4,131 @@ import pytest
 
 from warehousesim.analysis.kpis import kpis, order_table
 from warehousesim.api import run
-from warehousesim.model.layout import Layout, LayoutConfig
+from warehousesim.model.layout import (DEFAULT_PLAN_METRES_PER_PIXEL, PLAN_HEIGHT_PX,
+                                       Layout, LayoutConfig, interpolate_nodes, plan_edge_distance_m)
+from warehousesim.model.inventory import Inventory
 from warehousesim.scenarios import Scenario
 from warehousesim.strategies import REGISTRY
+from warehousesim.ui.replay import Replay
+from warehousesim.ui.figures import warehouse_figure
 
 
 def small(**kw) -> Scenario:
     sc = Scenario(layout=LayoutConfig(aisles=5, positions=8, racking_aisles=2))
+    sc.workload.oversize_share, sc.workload.racking_share = 0.03, 0.12
     sc.workload.days, sc.workload.orders, sc.workload.skus = 4, 300, 200
     for k, v in kw.items():
         setattr(sc.strategies, k, v)
     return sc
+
+
+def test_location_category_and_sublocation_override_resolution():
+    lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True,
+                              racking_aisles=0, hazmat_aisles=0, oversize_nodes=0,
+                              shelf_slots_per_node={"S": 0, "M": 1}))
+
+    assert len(lay.resolved_sublocations("A1_1")) == 2
+
+    lay.location_sublocation_overrides["A1_1"] = [
+        {"category": "standard", "width_cm": 120.0, "length_cm": 50.0, "height_cm": 70.0},
+        {"category": "standard", "width_cm": 80.0, "length_cm": 40.0, "height_cm": 60.0},
+        {"category": "standard", "width_cm": 60.0, "length_cm": 30.0, "height_cm": 50.0},
+    ]
+    resolved = lay.resolved_sublocations("A1_1")
+
+    assert len(resolved) == 3
+    assert resolved[0]["width_cm"] == 120.0
+    assert resolved[2]["height_cm"] == 50.0
+
+
+def test_inventory_slot_rejects_different_sku():
+    lay = Layout(LayoutConfig())
+    inv = Inventory(lay, {"SKU-A": 100.0, "SKU-B": 100.0})
+    slot = 0
+
+    inv.claim_space(slot, 100.0)
+    inv.add(slot, "SKU-A", 1)
+
+    assert inv.slot_accepts(slot, "SKU-A")
+    assert not inv.slot_accepts(slot, "SKU-B")
+    with pytest.raises(ValueError, match="different SKU"):
+        inv.add(slot, "SKU-B", 1)
+
+
+def test_layout_uses_two_shelf_sublocations_by_default():
+    lay = Layout(LayoutConfig())
+    assert lay.shelf_sublocations_per_node == 2
+    assert lay.shelf_sublocation_dims_cm == [(100.0, 60.0, 66.0), (100.0, 60.0, 66.0)]
+
+
+def test_shelf_sublocations_report_article_and_quantity():
+    lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                              hazmat_aisles=0, oversize_nodes=0,
+                              shelf_slots_per_node={"S": 0, "M": 1}))
+    node = lay.index["A1_1"]
+    slots = [slot for slot, slot_node in enumerate(lay.slot_node) if slot_node == node]
+    ev = pd.DataFrame([
+        {"ts": 0.0, "event": "stock_init", "worker": None, "node": "A1_1",
+         "node_to": None, "sku": "SKU-A", "qty": 7, "slot": slots[0], "volume": 700,
+         "duration": 0.0, "info": None},
+        {"ts": 50.0, "event": "picked", "worker": "picker1", "node": "A1_1",
+         "node_to": None, "sku": "SKU-A", "qty": 3, "slot": slots[0], "volume": 300,
+         "duration": 0.0, "info": None},
+    ])
+    rp = Replay(ev, lay)
+    states = rp.shelf_sublocation_states(20.0)
+    node_states = [state for state in states if state["node_name"] == "A1_1"]
+
+    assert node_states[0]["article_id"] == "SKU-A"
+    assert node_states[0]["article_count"] == 7
+    assert node_states[1]["empty"]
+    assert node_states[1]["article_count"] == 0
+
+    picked_states = rp.shelf_sublocation_states(100.0)
+    picked_node_states = [state for state in picked_states if state["node_name"] == "A1_1"]
+    assert picked_node_states[0]["article_count"] == 4
+
+
+def test_detailed_view_maps_storage_fill_by_storage_subset():
+    lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                              hazmat_aisles=0, oversize_nodes=0,
+                              shelf_slots_per_node={"S": 0, "M": 1}))
+    rp = Replay(pd.DataFrame(columns=["ts", "event", "worker", "node", "node_to", "sku", "qty", "slot", "volume", "duration", "info"]), lay)
+    figure = warehouse_figure(rp, [0.0], detailed_shelf_view=True,
+                              shelf_sublocation_count=2,
+                              shelf_sublocation_dims_cm=[(100.0, 60.0, 66.0)] * 2)
+    assert len(figure.data) >= 6
+
+
+def test_layout_separates_shelf_locations_from_walking_nodes():
+    lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                              hazmat_aisles=0, oversize_nodes=0, shelf_slots_per_node={"S": 0, "M": 1}))
+    storage = lay.index["A5_5"]
+    walk = lay.walk_node_for(storage)
+    assert storage != walk
+    assert lay.meta[lay.names[storage]]["zone"] == "storage"
+    assert lay.meta[lay.names[walk]]["zone"] == "walking"
+    assert lay.names[walk] == "W3_5"
+    assert "FX1" in lay.graph
+    assert "BX6" in lay.graph
+    assert "W1_1" in lay.graph
+    assert "W6_22" in lay.graph
+    assert list(lay.graph.neighbors(lay.names[storage])) == [lay.names[walk]]
+    assert lay.path(walk, storage) == (walk, storage)
+
+
+def test_calibration_interpolates_shelf_row_endpoints():
+    lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                              hazmat_aisles=0, oversize_nodes=0, shelf_slots_per_node={"S": 0, "M": 1}))
+    nodes = sorted([n for n in lay.names if lay.meta[n]["zone"] == "storage" and lay.meta[n]["column"] == 4],
+                   key=lambda n: lay.meta[n]["pos"])
+    mapping = {"shelf_locations": {}}
+    updated = interpolate_nodes(lay, mapping, nodes, "A5_1", "A5_22", (100.0, 200.0), (100.0, 420.0), "shelf_locations")
+
+    assert len(updated) == 20
+    assert mapping["shelf_locations"]["A5_1"] == [100.0, 200.0]
+    assert mapping["shelf_locations"]["A5_22"] == [100.0, 420.0]
+    assert mapping["shelf_locations"]["A5_11"] == pytest.approx([100.0, 304.2105263157895])
 
 
 def test_layout_connected_and_sized():
@@ -26,6 +140,103 @@ def test_layout_connected_and_sized():
     assert lay.dist(lay.IN, lay.PACK) > 0
     p = lay.path(lay.IN, lay.RET)
     assert p[0] == lay.IN and p[-1] == lay.RET
+
+
+def test_building_plan_loads_editable_walk_graph(tmp_path):
+    cfg = LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                       hazmat_aisles=0, oversize_nodes=0, shelf_slots_per_node={"S": 0, "M": 1})
+    baseline = Layout(cfg)
+    walkable_edges = [
+        {"from": a, "to": b, "distance_m": baseline.graph.edges[a, b]["w"]}
+        for a, b in baseline.graph.edges
+        if baseline.meta[a]["zone"] != "storage" and baseline.meta[b]["zone"] != "storage"
+    ]
+    walkable_edges.append({"from": "W1_7", "to": "W2_7"})
+    location_map = tmp_path / "locations.json"
+    location_map.write_text(__import__("json").dumps({
+        "coordinate_origin": "bottom-left",
+        "walking_locations": {"W1_7": [100, 100], "W2_7": [110, 100]},
+        "graph_edges": walkable_edges,
+    }), encoding="utf-8")
+
+    edited = Layout(cfg.model_copy(update={"plan_location_map": str(location_map)}))
+    assert edited.graph.has_edge("W1_7", "W2_7")
+    assert edited.path(edited.index["W1_7"], edited.index["W2_7"]) == (
+        edited.index["W1_7"], edited.index["W2_7"])
+    assert edited.dist(edited.index["W1_7"], edited.index["W2_7"]) == pytest.approx(
+        10 * DEFAULT_PLAN_METRES_PER_PIXEL)
+    assert plan_edge_distance_m({"walking_locations": {"A": [0, 0], "B": [6, 8]}}, "A", "B") == pytest.approx(
+        10 * DEFAULT_PLAN_METRES_PER_PIXEL)
+
+    location_map.write_text(__import__("json").dumps({"graph_edges": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="connected"):
+        Layout(cfg.model_copy(update={"plan_location_map": str(location_map)}))
+
+
+def test_building_plan_loads_custom_walking_node(tmp_path):
+    cfg = LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                       hazmat_aisles=0, oversize_nodes=0, shelf_slots_per_node={"S": 0, "M": 1})
+    baseline = Layout(cfg)
+    graph_edges = [
+        {"from": a, "to": b, "distance_m": baseline.graph.edges[a, b]["w"]}
+        for a, b in baseline.graph.edges
+        if baseline.meta[a]["zone"] != "storage" and baseline.meta[b]["zone"] != "storage"
+    ]
+    graph_edges.append({"from": "W1_8", "to": "CUSTOM_W1"})
+    location_map = tmp_path / "locations.json"
+    location_map.write_text(__import__("json").dumps({
+        "coordinate_origin": "bottom-left",
+        "custom_nodes": {"CUSTOM_W1": {"type": "walking"}},
+        "walking_locations": {"W1_8": [100, 100], "CUSTOM_W1": [110, 100]},
+        "graph_edges": graph_edges,
+    }), encoding="utf-8")
+
+    custom = Layout(cfg.model_copy(update={"plan_location_map": str(location_map)}))
+    assert custom.graph.has_edge("W1_8", "CUSTOM_W1")
+    assert custom.meta["CUSTOM_W1"]["zone"] == "walking"
+    assert custom.dist(custom.index["W1_8"], custom.index["CUSTOM_W1"]) == pytest.approx(
+        10 * DEFAULT_PLAN_METRES_PER_PIXEL)
+
+    deleted_data = __import__("json").loads(location_map.read_text(encoding="utf-8"))
+    deleted_data["deleted_nodes"] = ["CUSTOM_W1"]
+    deleted_data["walking_locations"].pop("CUSTOM_W1")
+    deleted_data["graph_edges"] = [edge for edge in deleted_data["graph_edges"]
+                                    if "CUSTOM_W1" not in (edge["from"], edge["to"])]
+    location_map.write_text(__import__("json").dumps(deleted_data), encoding="utf-8")
+    deleted_custom = Layout(cfg.model_copy(update={"plan_location_map": str(location_map)}))
+    assert "CUSTOM_W1" not in deleted_custom.graph
+
+
+def test_building_plan_deletes_shelf_and_walking_nodes(tmp_path):
+    cfg = LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                       hazmat_aisles=0, oversize_nodes=0, shelf_slots_per_node={"S": 0, "M": 1})
+    shelf_only = tmp_path / "shelf_deleted.json"
+    shelf_only.write_text(__import__("json").dumps({"deleted_nodes": ["A1_1"]}), encoding="utf-8")
+    after_shelf = Layout(cfg.model_copy(update={"plan_location_map": str(shelf_only)}))
+    assert "A1_1" not in after_shelf.graph
+    assert after_shelf.n_slots == 243
+
+    walking = tmp_path / "walking_deleted.json"
+    walking.write_text(__import__("json").dumps({"deleted_nodes": ["W1_1"]}), encoding="utf-8")
+    after_walking = Layout(cfg.model_copy(update={"plan_location_map": str(walking)}))
+    assert "W1_1" not in after_walking.graph
+    assert "A1_1" not in after_walking.graph
+    assert "A2_1" not in after_walking.graph
+    assert after_walking.n_slots == 242
+
+
+def test_building_plan_requires_explicit_location_map():
+    lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                              hazmat_aisles=0, oversize_nodes=0, shelf_slots_per_node={"S": 0, "M": 1}))
+    storage = [i for i, name in enumerate(lay.names) if lay.meta[name]["zone"] == "storage"]
+    walking = [i for i, name in enumerate(lay.names) if lay.meta[name]["zone"] == "walking"]
+    assert lay.n_slots == 244 and set(lay.slot_area) == {"shelf"}
+    assert len(storage) == 244 and len(walking) == 132
+    assert lay.plan_location_map_loaded
+    for node in storage:
+        neighbors = list(lay.graph.neighbors(lay.names[node]))
+        assert len(neighbors) == 1
+        assert lay.meta[neighbors[0]]["zone"] == "walking"
 
 
 def test_deterministic():
@@ -152,7 +363,7 @@ def test_replay_putaway_follows_decisions(tmp_path):
     from warehousesim.data.wms import import_wms, scenario_for
     make(tmp_path, days=3, orders=200)
     wl, real, _ = import_wms(tmp_path)
-    sc = scenario_for(wl, Scenario().with_staffing(3, 1, 2))
+    sc = scenario_for(wl, Scenario(layout=LayoutConfig()).with_staffing(3, 1, 2))
     sc.strategies.putaway = {"name": "replay", "path": str(tmp_path / "putaways.csv")}
     ev, _ = run(sc, wl)
     rec = pd.read_csv(tmp_path / "putaways.csv").set_index("key").node
@@ -225,7 +436,7 @@ def test_scenario_files_extends_overrides_dump(tmp_path):
     assert base == Scenario()                                        # file holds exactly the code defaults
     assert Scenario.model_validate(yaml.safe_load(dump_yaml(base))) == base      # dump round-trips
     quick = Scenario.from_yaml(SCENARIO_DIR / "quick.yaml")          # extends: baseline.yaml
-    assert quick.workload.days == 7 and quick.workload.orders == 2000 and quick.layout.aisles == 10
+    assert quick.workload.days == 7 and quick.workload.orders == 2000 and quick.layout.aisles == 12
     sc = apply_overrides(base, "layout:\n  oversize_nodes: 12\ntimes:\n  pick_base: 25\n")
     assert sc.layout.oversize_nodes == 12 and sc.times.pick_base == 25 and sc.times.pack_base == base.times.pack_base
     with pytest.raises(Exception):
@@ -263,7 +474,7 @@ def test_experiment_plan_csv_xlsx_errors(tmp_path):
     # all problems are reported with row numbers
     bad = read_plan(io.StringIO("run,strategies.putaway,layout.gibtsnicht,staffing\nx,nope,1,\ny,abc,,3/1\n"), "b.csv")
     _, errs = build_runs(bad, base)
-    assert len(errs) == 2 and "Zeile 2" in errs[0] and "Zeile 3" in errs[1]
+    assert len(errs) == 2 and "Row 2" in errs[0] and "Row 3" in errs[1]
 
 
 def test_racking_shelf_areas_and_forklift_picks():

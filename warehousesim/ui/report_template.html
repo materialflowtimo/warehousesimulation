@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Warehouse-Simulation – Phase 1 Ergebnis</title>
+<title>Warehouse Simulation – Phase 1 results</title>
 <style>
 :root{color-scheme:light;--bg:#fff;--surface:#f6f7f9;--line:#e3e5e8;--t1:#191919;--t2:#666;--grid:#e8eaed;
  --pick:#257de0;--putaway:#f47230;--pack:#008a17;--ret:#6a4ce2;--idle:#9c9c9c;--bar:#257de0;--ramp0:#eaf2fc;--ramp1:#12478f;--bad:#c5221f}
@@ -37,62 +37,62 @@ details{margin-top:6px}
 </style>
 </head>
 <body>
-<h1>Warehouse-Simulation – Phase 1</h1>
+<h1>Warehouse Simulation – Phase 1</h1>
 <div class="sub" id="sub"></div>
 <div class="tiles" id="tiles"></div>
 
-<h2>2D-Ansicht (Dienstag, Tag 8, 09:00–10:30)</h2>
+<h2>2D view (Tuesday, day 8, 09:00–10:30)</h2>
 <div class="card">
   <canvas id="cv"></canvas>
   <div class="ctl">
     <button id="play">▶ Play</button>
-    <input id="sl" type="range" min="0" max="0" value="0" aria-label="Zeit">
-    <select id="spd" aria-label="Geschwindigkeit"><option value="6">1×</option><option value="14" selected>2×</option><option value="30">5×</option></select>
+    <input id="sl" type="range" min="0" max="0" value="0" aria-label="Time">
+    <select id="spd" aria-label="Speed"><option value="6">1×</option><option value="14" selected>2×</option><option value="30">5×</option></select>
   </div>
   <div class="legend" id="lg"></div>
-  <div id="status">Auf einen Mitarbeiter tippen für Details.</div>
+  <div id="status">Tap a worker for details.</div>
 </div>
 
-<h2>Was fällt auf</h2>
+<h2>Key observations</h2>
 <ul class="find" id="find"></ul>
 
-<h2>Durchlaufzeit je Auftrag</h2>
+<h2>Lead time per order</h2>
 <div class="card"><svg id="hist" width="100%" viewBox="0 0 640 220"></svg>
-<div class="note">Ankunft bis Versand in Stunden (2-h-Klassen). Versand erfolgt nur zum täglichen Cut-off um 16:00, daher die Stufen.</div></div>
+<div class="note">Arrival to shipping in hours (2-h bins). Orders ship only at the daily cut-off at 16:00, hence the steps.</div></div>
 
-<h2>Auslastung je Mitarbeiter</h2>
+<h2>Utilization per worker</h2>
 <div class="card"><svg id="util" width="100%" viewBox="0 0 640 300"></svg>
-<div class="note">Arbeitszeit (inkl. Laufen) im Verhältnis zur Schichtzeit.</div></div>
+<div class="note">Working time (incl. walking) relative to shift time.</div></div>
 
-<h2>Offene Aufgaben über den Monat</h2>
+<h2>Open tasks over the month</h2>
 <div class="card"><svg id="queue" width="100%" viewBox="0 0 640 240"></svg>
-<div class="note">Stündlicher Stand wartender Aufgaben je Art. Die Einlagerung staut sich, weil Anlieferungen in Schüben kommen.</div></div>
+<div class="note">Hourly count of waiting tasks per kind. Putaway backs up because deliveries arrive in bursts.</div></div>
 
-<h2>Strategievergleich (ganzer Monat, gleiche Daten und Zufallszahlen)</h2>
+<h2>Strategy comparison (whole month, same data and random numbers)</h2>
 <div class="card scroll"><table id="cmp"></table></div>
-<div class="note">Fett = bester Wert der Spalte. Termintreue ist überall 100 %: das Personal reicht aus, Unterschiede zeigen sich bei Strecke und Wartezeit.</div>
+<div class="note">Bold = best value in the column. The on-time rate is 100 % everywhere: staffing is sufficient, the differences show up in distance and waiting time.</div>
 
-<h2>Personal-Sensitivität (Kommissionierer je Schicht)</h2>
+<h2>Staffing sensitivity (pickers per shift)</h2>
 <div class="card scroll"><table id="staff"></table></div>
 
-<h2>Hinweise</h2>
-<details open><summary>Vereinfachungen dieses Stands</summary>
+<h2>Notes</h2>
+<details open><summary>Simplifications in this version</summary>
 <ul class="find note">
-<li>Alle Daten sind <b>synthetisch</b> (erfunden), nicht aus einem echten Lager.</li>
-<li>Keine Staus auf Wegen, Packer ohne eigene Stationen, ein Versand-Cut-off pro Tag, Lager nur wenig gefüllt.</li>
-<li>Aussagen zu Strategien gelten nur für dieses Layout und diese Last; sie sind Beobachtungen, keine Empfehlung.</li>
+<li>All data is <b>synthetic</b> (invented), not from a real warehouse.</li>
+<li>No congestion on paths, packers without their own stations, one shipping cut-off per day, warehouse only lightly filled.</li>
+<li>Statements about strategies hold only for this layout and this workload; they are observations, not recommendations.</li>
 </ul></details>
 
 <script>
 const D=/*__DATA__*/null;
 const $=id=>document.getElementById(id);
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const fmt=(x,d=1)=>x==null?'–':x.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d});
+const fmt=(x,d=1)=>x==null?'–':x.toLocaleString('en-GB',{minimumFractionDigits:d,maximumFractionDigits:d});
 const K=D.K, S=D.sc;
-$('sub').textContent=`${S.days} Tage · ${S.orders.toLocaleString('de-DE')} Aufträge · ${S.slots.toLocaleString('de-DE')} Lagerplätze · ${S.skus.toLocaleString('de-DE')} Artikel · Seed ${S.seed} · ${S.events.toLocaleString('de-DE')} Ereignisse`;
-const tiles=[[K.orders_shipped.toLocaleString('de-DE'),`von ${K.orders_arrived.toLocaleString('de-DE')} Aufträgen versandt`],
- [fmt(K.on_time_rate*100,1)+' %','Termintreue'],[fmt(K.lead_time_h_mean)+' h',`Ø Durchlaufzeit (P95 ${fmt(K.lead_time_h_p95)} h)`],
- [fmt(K.walked_km_total,0)+' km','gelaufene Strecke gesamt'],[fmt(K.putaway_wait_min_mean/60)+' h','Ø Wartezeit Einlagerung'],[K.lines_short,'Positionen mit Fehlmenge']];
+$('sub').textContent=`${S.days} days · ${S.orders.toLocaleString('en-GB')} orders · ${S.slots.toLocaleString('en-GB')} storage slots · ${S.skus.toLocaleString('en-GB')} articles · seed ${S.seed} · ${S.events.toLocaleString('en-GB')} events`;
+const tiles=[[K.orders_shipped.toLocaleString('en-GB'),`of ${K.orders_arrived.toLocaleString('en-GB')} orders shipped`],
+ [fmt(K.on_time_rate*100,1)+' %','on-time rate'],[fmt(K.lead_time_h_mean)+' h',`mean lead time (P95 ${fmt(K.lead_time_h_p95)} h)`],
+ [fmt(K.walked_km_total,0)+' km','total distance walked'],[fmt(K.putaway_wait_min_mean/60)+' h','mean putaway waiting time'],[K.lines_short,'lines with shortage']];
 $('tiles').innerHTML=tiles.map(t=>`<div class="tile"><b>${t[0]}</b><span>${t[1]}</span></div>`).join('');
 
 // ---------- findings (computed from the data) ----------
@@ -101,23 +101,23 @@ $('tiles').innerHTML=tiles.map(t=>`<div class="tile"><b>${t[0]}</b><span>${t[1]}
  const rnd=by('random','nearest'), near=by('nearest','nearest'), abc=by('abc','nearest'), ss=by('nearest','nearest','s_shape');
  const st=D.staff, s1=st[0], s2=st[1];
  const L=[
-  `<b>Einlagerung ist der Engpass.</b> Eine eingelagerte Ladeeinheit wartet im Mittel ${fmt(K.putaway_wait_min_mean/60)} h, obwohl die Fahrer nur zu ${fmt(D.workers.filter(w=>w.role=='driver').reduce((a,w)=>a+w.util,0)/2*100,0)} % ausgelastet sind – die Anlieferungen kommen in Schüben (6 pro Woche).`,
-  `<b>Zufällige Einlagerung kostet Weg:</b> ${fmt(rnd.km,0)} km statt ${fmt(near.km,0)} km bei „nearest“ (+${fmt((rnd.km/near.km-1)*100,0)} %), die Wartezeit der Einlagerung ist ${fmt(rnd.pwait/near.pwait,1)}× so hoch.`,
-  `<b>„abc“ schlägt „nearest“ hier nicht</b> (${fmt(abc.km,0)} km vs. ${fmt(near.km,0)} km): Im kompakten Layout liegen Wareneingang und Packplatz nah beieinander, C-Artikel weit hinten verlängern nur die Einlagerwege. Die Parameter der Strategie sind noch ungetunt.`,
-  `<b>Routing:</b> S-Form ${fmt(ss.km,0)} km vs. Nearest-Neighbor ${fmt(near.km,0)} km.`,
-  `<b>Personal:</b> mit ${s1.pickers} Kommissionierer je Schicht sinkt die Termintreue auf ${fmt(s1.on_time*100,0)} % (Ø Durchlauf ${fmt(s1.lead/24,1)} Tage); mit ${s2.pickers} sind es ${fmt(s2.on_time*100,0)} %. Das Lager kippt also abrupt, sobald die Kapazität nicht mehr reicht.`];
+  `<b>Putaway is the bottleneck.</b> A handling unit waits ${fmt(K.putaway_wait_min_mean/60)} h on average to be put away, although the drivers are only ${fmt(D.workers.filter(w=>w.role=='driver').reduce((a,w)=>a+w.util,0)/2*100,0)} % utilized – deliveries arrive in bursts (6 per week).`,
+  `<b>Random putaway costs distance:</b> ${fmt(rnd.km,0)} km instead of ${fmt(near.km,0)} km with “nearest” (+${fmt((rnd.km/near.km-1)*100,0)} %), and the putaway waiting time is ${fmt(rnd.pwait/near.pwait,1)}× as high.`,
+  `<b>“abc” does not beat “nearest” here</b> (${fmt(abc.km,0)} km vs. ${fmt(near.km,0)} km): in the compact layout, goods receiving and the pack station are close together, so C articles far in the back only lengthen putaway trips. The strategy parameters are not tuned yet.`,
+  `<b>Routing:</b> S-shape ${fmt(ss.km,0)} km vs. nearest neighbor ${fmt(near.km,0)} km.`,
+  `<b>Staffing:</b> with ${s1.pickers} picker(s) per shift the on-time rate drops to ${fmt(s1.on_time*100,0)} % (mean lead time ${fmt(s1.lead/24,1)} days); with ${s2.pickers} it is ${fmt(s2.on_time*100,0)} %. So the warehouse tips over abruptly as soon as capacity is no longer sufficient.`];
  $('find').innerHTML=L.map(x=>`<li>${x}</li>`).join('');
 })();
 
 // ---------- tables ----------
 (function(){
  const R=D.rows.slice();
- const cols=[['putaway','Einlagerung'],['dispatching','Dispatching'],['routing','Routing'],['on_time','Termintreue',v=>fmt(v*100,1)+' %',1],
-  ['lead','Ø Lauf h',v=>fmt(v),0],['p95','P95 h',v=>fmt(v),0],['km','Strecke km',v=>fmt(v,0),0],['pwait','Einlager-Wartez. min',v=>fmt(v,0),0],['u_pick','Ausl. Komm.',v=>fmt(v*100,0)+' %',0]];
+ const cols=[['putaway','Putaway'],['dispatching','Dispatching'],['routing','Routing'],['on_time','On-time',v=>fmt(v*100,1)+' %',1],
+  ['lead','Mean lead h',v=>fmt(v),0],['p95','P95 h',v=>fmt(v),0],['km','Distance km',v=>fmt(v,0),0],['pwait','Putaway wait min',v=>fmt(v,0),0],['u_pick','Util. pickers',v=>fmt(v*100,0)+' %',0]];
  const best={};cols.slice(3).forEach(c=>{const vs=R.map(r=>r[c[0]]);best[c[0]]=c[3]?Math.max(...vs):Math.min(...vs)});
  $('cmp').innerHTML='<tr>'+cols.map(c=>`<th>${c[1]}</th>`).join('')+'</tr>'+R.map(r=>'<tr>'+cols.map((c,i)=>{
   const v=r[c[0]];return i<3?`<td>${v}</td>`:`<td class="${Math.abs(v-best[c[0]])<1e-9?'best':''}">${c[2](v)}</td>`}).join('')+'</tr>').join('');
- $('staff').innerHTML='<tr><th>Kommissionierer je Schicht</th><th></th><th>Termintreue</th><th>Ø Lauf h</th><th>Ausl. Komm.</th><th>Strecke km</th></tr>'+
+ $('staff').innerHTML='<tr><th>Pickers per shift</th><th></th><th>On-time</th><th>Mean lead h</th><th>Util. pickers</th><th>Distance km</th></tr>'+
   D.staff.map(s=>`<tr><td>${s.pickers}</td><td></td><td>${fmt(s.on_time*100,1)} %</td><td>${fmt(s.lead)}</td><td>${fmt(s.u_pick*100,0)} %</td><td>${fmt(s.km,0)}</td></tr>`).join('');
 })();
 
@@ -128,11 +128,11 @@ function barPath(x,y,w,h,r){r=Math.min(r,w/2,h);return `M${x},${y+h}V${y+r}Q${x}
 (function hist(){
  const s=$('hist'),W=640,H=220,m={l:44,r:8,t:10,b:30},h=D.hist,mx=Math.max(...h),iw=W-m.l-m.r,ih=H-m.t-m.b,bw=iw/h.length;
  for(let i=0;i<=4;i++){const y=m.t+ih*(1-i/4);el(s,'line',{x1:m.l,x2:W-m.r,y1:y,y2:y,class:'grid'});el(s,'text',{x:m.l-6,y:y+4,'text-anchor':'end'},Math.round(mx*i/4))}
- h.forEach((v,i)=>{const bh=ih*v/mx;const p=el(s,'path',{d:barPath(m.l+i*bw+1,m.t+ih-bh,bw-2,bh,4),fill:css('--bar')});el(p,'title',{},`${i*2}–${i*2+2} h: ${v} Aufträge`)});
+ h.forEach((v,i)=>{const bh=ih*v/mx;const p=el(s,'path',{d:barPath(m.l+i*bw+1,m.t+ih-bh,bw-2,bh,4),fill:css('--bar')});el(p,'title',{},`${i*2}–${i*2+2} h: ${v} orders`)});
  [0,12,24,36,48].forEach(v=>el(s,'text',{x:m.l+iw*v/48,y:H-10,'text-anchor':'middle'},v+' h'));
 })();
 (function util(){
- const s=$('util'),W=640,w=D.workers,rowH=300/w.length,col={picker:'--pick',driver:'--putaway',packer:'--pack'},lab={picker:'Kommissionierer',driver:'Staplerfahrer',packer:'Packer'};
+ const s=$('util'),W=640,w=D.workers,rowH=300/w.length,col={picker:'--pick',driver:'--putaway',packer:'--pack'},lab={picker:'Pickers',driver:'Forklift drivers',packer:'Packers'};
  w.forEach((k,i)=>{const y=8+i*(rowH),bw=(W-150)*Math.min(k.util,1);
   el(s,'text',{x:0,y:y+rowH*0.55},k.id);
   el(s,'path',{d:`M90,${y}h${bw}v${rowH*0.6}h-${bw}z`,fill:css(col[k.role]||'--bar')});
@@ -143,12 +143,12 @@ function barPath(x,y,w,h,r){r=Math.min(r,w/2,h);return `M${x},${y+h}V${y+r}Q${x}
 })();
 (function queue(){
  const s=$('queue'),W=640,H=240,m={l:40,r:8,t:10,b:28},iw=W-m.l-m.r,ih=H-m.t-m.b,
-  keys=[['putaway','--putaway','Einlagerung'],['pick','--pick','Kommissionieren'],['pack','--pack','Packen']],
+  keys=[['putaway','--putaway','Putaway'],['pick','--pick','Picking'],['pack','--pack','Packing']],
   n=D.q.pick.length,mx=Math.max(1,...keys.map(k=>Math.max(...D.q[k[0]])));
  for(let i=0;i<=4;i++){const y=m.t+ih*(1-i/4);el(s,'line',{x1:m.l,x2:W-m.r,y1:y,y2:y,class:'grid'});el(s,'text',{x:m.l-6,y:y+4,'text-anchor':'end'},Math.round(mx*i/4))}
  keys.forEach(([k,c])=>{const d=D.q[k].map((v,i)=>`${i?'L':'M'}${m.l+iw*i/(n-1)},${m.t+ih*(1-v/mx)}`).join('');
   el(s,'path',{d,fill:'none',stroke:css(c),'stroke-width':2,'stroke-linejoin':'round'})});
- for(let d=0;d<=S.days;d+=5)el(s,'text',{x:m.l+iw*d*24/(n-1),y:H-8,'text-anchor':'middle'},'Tag '+d);
+ for(let d=0;d<=S.days;d+=5)el(s,'text',{x:m.l+iw*d*24/(n-1),y:H-8,'text-anchor':'middle'},'Day '+d);
  s.parentNode.insertAdjacentHTML('beforeend','<div class="legend">'+keys.map(k=>`<span><i style="background:${css(k[1])}"></i>${k[2]}</span>`).join('')+'</div>');
 })();
 
@@ -158,8 +158,8 @@ fetch('frames.json').then(r=>r.json()).then(frames=>{
  let minx=1e9,maxx=-1e9,miny=1e9,maxy=-1e9;N.forEach(n=>{minx=Math.min(minx,n[0]);maxx=Math.max(maxx,n[0]);miny=Math.min(miny,n[1]);maxy=Math.max(maxy,n[1])});
  const pad=5,bw=maxx-minx+2*pad,bh=maxy-miny+2*pad;
  let fmax=5;frames.forEach(f=>f.f.forEach(v=>{if(v>fmax)fmax=v}));fmax=Math.ceil(fmax/5)*5;
- const stateName=['frei','Kommissionieren','Einlagern','Packen','Retoure prüfen'],stateCol=['--idle','--pick','--putaway','--pack','--ret'];
- $('lg').innerHTML=stateName.map((n,i)=>`<span><i style="background:${css(stateCol[i])}"></i>${n}</span>`).join('')+`<span>Regalfüllgrad 0<span class="ramp"></span>${fmax} %</span>`;
+ const stateName=['idle','picking','putaway','packing','checking return'],stateCol=['--idle','--pick','--putaway','--pack','--ret'];
+ $('lg').innerHTML=stateName.map((n,i)=>`<span><i style="background:${css(stateCol[i])}"></i>${n}</span>`).join('')+`<span>Shelf fill level 0<span class="ramp"></span>${fmax} %</span>`;
  let sc=1,ox=0,oy=0,idx=0,timer=null,sel=null;
  function resize(){const w=cv.clientWidth,dpr=window.devicePixelRatio||1,h=Math.round(w*bh/bw);cv.width=w*dpr;cv.height=h*dpr;cv.style.height=h+'px';ctx.setTransform(dpr,0,0,dpr,0,0);sc=w/bw;ox=(pad-minx)*sc;oy=(pad-miny)*sc;draw()}
  const X=x=>ox+x*sc,Y=y=>oy+y*sc;
@@ -176,8 +176,8 @@ fetch('frames.json').then(r=>r.json()).then(frames=>{
    ctx.lineWidth=i==sel?3:1.5;ctx.strokeStyle=i==sel?css('--t1'):css('--bg');ctx.stroke()});
   const tt=f.t%86400,hh=Math.floor(tt/3600),mm=Math.floor(tt%3600/60),ss=tt%60;
   $('sl').value=idx;
-  let s=`${String(hh).padStart(2,'0')}:${String(mm).padStart(2,'0')}:${String(ss).padStart(2,'0')} · wartend: ${f.q[0]} Kommissionieren, ${f.q[1]} Einlagern, ${f.q[2]} Packen`;
-  if(sel!=null){const w=f.w[sel];s+=` · <b>${D.wids[sel]}</b>: ${w[2]<0?'nicht im Dienst':stateName[w[2]]}`}
+  let s=`${String(hh).padStart(2,'0')}:${String(mm).padStart(2,'0')}:${String(ss).padStart(2,'0')} · waiting: ${f.q[0]} picking, ${f.q[1]} putaway, ${f.q[2]} packing`;
+  if(sel!=null){const w=f.w[sel];s+=` · <b>${D.wids[sel]}</b>: ${w[2]<0?'off duty':stateName[w[2]]}`}
   $('status').innerHTML=s;
  }
  $('sl').max=frames.length-1;

@@ -6,12 +6,13 @@ from pathlib import Path
 
 from ..api import run
 from ..data.synthetic import SyntheticConfig, generate
+from ..model.layout import LayoutConfig
 from ..scenarios import Scenario
 from .wms import export_wms
 
 
 def hidden_reality(days=14, orders=4700) -> Scenario:
-    sc = Scenario(seed=99, workload=SyntheticConfig(days=days, orders=orders, skus=2000))
+    sc = Scenario(seed=99, layout=LayoutConfig(), workload=SyntheticConfig(days=days, orders=orders, skus=2000))
     sc = sc.with_staffing(3, 1, 2)
     t = sc.times
     t.pick_base, t.pick_per_unit, t.pack_base, t.putaway_store = 30.0, 4.5, 70.0, 45.0   # slower than the model

@@ -1,246 +1,246 @@
-# Warehouse-Simulation – Gesamtplan
+# Warehouse Simulation – Overall Plan
 
-Status: Entwurf v0.1 – zur gemeinsamen Abstimmung. Nichts davon ist in Stein gemeißelt.
+Status: Draft v0.1 – for joint review. None of this is set in stone.
 
-## 1. Ziele
+## 1. Goals
 
-1. **Ein Warehouse abbilden**: Wareneingang, Einlagerung, (manuelles) Lager mit vielen Artikeln unterschiedlicher Größe, Auslagerung/Kommissionierung, Packbereich, Warenausgang, Retouren.
-2. **Generisch & änderbar**: Layout, Prozesse, Ressourcen und Strategien sind Konfiguration/Plugins, nicht fest verdrahtet.
-3. **Strategien vergleichen**: Einlagerung (Slotting), Dispatching (wer macht welche Aufgabe), Scheduling (Auftragsfreigabe, Wellen, Batches), Lagerbetrieb (Nachschub, Umlagerung) – austauschbar und unter gleichen Bedingungen testbar.
-4. **Beobachten**: Benutzeroberfläche mit Live-/Replay-Ansicht und KPIs.
-5. **Reale Daten**: echte Daten importieren, damit die Simulation „nachspielen“ und mit der Realität vergleichen (Validierung) bzw. aus ihnen kalibriert werden kann.
+1. **Model a warehouse**: goods receiving, putaway, (manual) storage with many articles of different sizes, retrieval/picking, packing area, shipping, returns.
+2. **Generic & changeable**: layout, processes, resources and strategies are configuration/plugins, not hard-wired.
+3. **Compare strategies**: putaway (slotting), dispatching (who does which task), scheduling (order release, waves, batches), warehouse operations (replenishment, relocation) – interchangeable and testable under identical conditions.
+4. **Observe**: user interface with live/replay view and KPIs.
+5. **Real data**: import real data so the simulation can "replay" it and be compared with reality (validation) or calibrated from it.
 
-Nicht-Ziele (vorerst): 3D-Darstellung, Echtzeit-Anbindung an ein produktives WMS, Optimierungs-Solver (kommt später als Strategie-Plugin).
+Non-goals (for now): 3D visualization, real-time connection to a production WMS, optimization solvers (will come later as a strategy plugin).
 
-## 2. Technologie-Entscheidungen
+## 2. Technology decisions
 
-| Thema | Vorschlag | Begründung |
+| Topic | Proposal | Rationale |
 |---|---|---|
-| Sprache | Python ≥ 3.11 | gewünscht; großes Ökosystem für Daten |
-| Simulationskern | **SimPy** (prozessbasierte ereignisdiskrete Simulation) | Hinweis: du schriebst „SymPy“ – das ist Computer-Algebra und nicht für DES gedacht. Ich gehe davon aus, dass **SimPy** gemeint ist. |
-| Modelle/Config | pydantic + YAML | validierte, versionierbare Szenarien |
-| Ereignisspeicher | Parquet (DuckDB zum Abfragen) oder SQLite | Event-Log ist die zentrale Schnittstelle |
-| Backend/API | FastAPI + WebSocket | Simulation steuern, Events streamen |
-| Frontend | Web (TypeScript + Canvas/PixiJS für Layout, einfache Charts für KPIs) | Beobachten im Browser, kein Desktop-Install |
-| Tests | pytest + hypothesis | Determinismus & Invarianten prüfen |
+| Language | Python ≥ 3.11 | requested; large ecosystem for data |
+| Simulation core | **SimPy** (process-based discrete-event simulation) | Note: you wrote "SymPy" – that is computer algebra and not intended for DES. I am assuming **SimPy** is meant. |
+| Models/config | pydantic + YAML | validated, versionable scenarios |
+| Event store | Parquet (DuckDB for querying) or SQLite | the event log is the central interface |
+| Backend/API | FastAPI + WebSocket | control the simulation, stream events |
+| Frontend | Web (TypeScript + Canvas/PixiJS for the layout, simple charts for KPIs) | observe in the browser, no desktop install |
+| Tests | pytest + hypothesis | check determinism & invariants |
 | Tooling | uv, ruff, mypy | |
 
-Frühe Option: Phase-1-UI in **Streamlit/Plotly** statt eigenem Frontend, wenn schnell etwas Sichtbares gewünscht ist; das Event-Log-Konzept macht den Wechsel später billig.
+Early option: phase 1 UI in **Streamlit/Plotly** instead of a custom frontend if something visible is wanted quickly; the event log concept makes switching later cheap.
 
-## 3. Leitprinzipien
+## 3. Guiding principles
 
-- **Event-Log als Single Source of Truth.** Die Simulation schreibt *nur* ein strukturiertes Ereignisprotokoll (wer/was/wo/wann/Zustandsübergang). UI, KPIs, Replay und Vergleich mit Realdaten lesen alle dasselbe Format. Reale Daten werden in dasselbe Format übersetzt → Sim und Realität sind direkt vergleichbar.
-- **Trennung Mechanik ↔ Politik.** Das Modell beschreibt *was möglich ist* (Wege, Zeiten, Kapazitäten); Strategien entscheiden *was getan wird*. Strategien sind Klassen hinter schmalen Interfaces.
-- **Deterministisch & reproduzierbar.** Ein Seed + eine Szenario-Datei → identisches Ergebnis. Eigene RNG-Streams pro Zufallsquelle (common random numbers für faire Strategievergleiche).
-- **Daten statt Code.** Layout, Artikelstamm, Ressourcen, Zeiten, Nachfrage in Konfigurationsdateien.
-- **Inkrementell.** Erst ein dünner vertikaler Schnitt durch alles, dann Tiefe.
+- **Event log as single source of truth.** The simulation writes *only* a structured event log (who/what/where/when/state transition). UI, KPIs, replay and comparison with real data all read the same format. Real data is translated into the same format → simulation and reality are directly comparable.
+- **Separation of mechanics ↔ policy.** The model describes *what is possible* (paths, times, capacities); strategies decide *what is done*. Strategies are classes behind narrow interfaces.
+- **Deterministic & reproducible.** One seed + one scenario file → identical result. Separate RNG streams per source of randomness (common random numbers for fair strategy comparisons).
+- **Data instead of code.** Layout, article master data, resources, times, demand in configuration files.
+- **Incremental.** First a thin vertical slice through everything, then depth.
 
-## 4. Architektur
+## 4. Architecture
 
 ```
-┌────────────┐   Szenario (YAML)   ┌───────────────────────────┐
-│  Szenario  │ ───────────────────▶│  Simulationskern (SimPy)  │
-│  Builder   │                     │  Modell + Prozesse        │
-└────────────┘                     │  + Strategien (Plugins)   │
+┌────────────┐   Scenario (YAML)   ┌───────────────────────────┐
+│  Scenario  │ ───────────────────▶│  Simulation core (SimPy)  │
+│  Builder   │                     │  Model + processes        │
+└────────────┘                     │  + strategies (plugins)   │
                                    └─────────────┬─────────────┘
- Realdaten ─▶ Importer ─┐                        │ schreibt
+ Real data ─▶ Importer ─┐                        │ writes
  (WMS/CSV)              ▼                        ▼
                   ┌──────────────────────────────────────┐
-                  │   Event-Log (kanonisches Schema)     │
+                  │   Event log (canonical schema)       │
                   └───────┬──────────────┬───────────────┘
                           ▼              ▼
-                 KPI/Analyse-Engine   API (FastAPI/WS) ─▶ Web-UI
-                          ▼             (Live + Replay)
-                 Experiment-Runner / Vergleich Sim↔Real
+                 KPI/analysis engine  API (FastAPI/WS) ─▶ Web UI
+                          ▼             (live + replay)
+                 Experiment runner / comparison sim↔real
 ```
 
-### 4.1 Paketstruktur (Vorschlag)
+### 4.1 Package structure (proposal)
 
 ```
 warehousesim/
-  core/          # Zeit, Event-Log, RNG-Streams, Simulations-Runner, Registry
-  model/         # Domänenmodell (siehe 4.2)
+  core/          # Time, event log, RNG streams, simulation runner, registry
+  model/         # Domain model (see 4.2)
   processes/     # inbound, putaway, storage, picking, packing, outbound, returns
   strategies/    # putaway/, dispatching/, scheduling/, replenishment/, routing/
-  scenarios/     # Laden, Validieren, Beispiel-Szenarien (YAML)
-  data/          # Importer (real → Event-Log), Exporter, Kalibrierung
-  analysis/      # KPIs, Vergleich, Validierung Sim↔Real
-  experiments/   # Replikationen, Parameter-Sweeps, Strategievergleich
-  api/           # FastAPI, WebSocket-Streaming
+  scenarios/     # Loading, validation, example scenarios (YAML)
+  data/          # Importers (real → event log), exporters, calibration
+  analysis/      # KPIs, comparison, validation sim↔real
+  experiments/   # Replications, parameter sweeps, strategy comparison
+  api/           # FastAPI, WebSocket streaming
 ui/              # Frontend
 tests/
 docs/
 ```
 
-### 4.2 Domänenmodell
+### 4.2 Domain model
 
-- **Layout/Topologie**: Zonen (Wareneingang, Lager, Pack, WA, Retoure, Puffer), Wegegraph mit Distanzen/Kapazitäten (Gänge, Kreuzungen, Docks). Koordinaten für die UI.
-- **Lagerplätze (Locations)**: Typ (Regal, Block, Boden, Fachboden), Maße/Tragfähigkeit, Position im Graph, Belegung. Lagerbereiche mit Zonen-Regeln (z. B. Schnelldreher vorn).
-- **Artikel (SKU)**: Maße, Gewicht, Stapelbarkeit, Gebindeeinheiten (Stück/Karton/Palette), Nachfrageprofil, Eigenschaften (Gefahrgut, Kühlung …).
-- **Ladeeinheiten**: Palette, Karton, Behälter, Einzelstück – mit Umpack-/Vereinzelungsvorgängen.
-- **Aufträge**: Wareneingangs-Avise/Lieferungen, Kundenaufträge (Positionen, Priorität, Deadline/Cut-off), Retouren.
-- **Ressourcen**: Mitarbeiter (Qualifikation, Schichten, Geschwindigkeit), Geräte (Handhubwagen, Stapler, Wagen) mit Kapazität, Packplätze, Docks/Rampen.
-- **Zeitmodelle**: Weg-/Fahrzeiten, Handlingzeiten (greifen, ablegen, scannen, packen) als Verteilungen oder aus Daten.
-- **Zustandsmaschinen** für Auftrag, Position, Ladeeinheit, Aufgabe (Task) → saubere Event-Ableitung.
+- **Layout/topology**: zones (goods receiving, storage, pack, shipping, returns, buffer), path graph with distances/capacities (aisles, intersections, docks). Coordinates for the UI.
+- **Storage slots (locations)**: type (rack, block, floor, shelf), dimensions/load capacity, position in the graph, occupancy. Storage areas with zone rules (e.g. fast movers at the front).
+- **Articles (SKU)**: dimensions, weight, stackability, packaging units (piece/carton/pallet), demand profile, properties (hazmat, refrigeration …).
+- **Load units**: pallet, carton, container, single item – with repacking/breakdown operations.
+- **Orders**: inbound advance notices/deliveries, customer orders (lines, priority, deadline/Cut-off), returns.
+- **Resources**: workers (qualification, shifts, speed), equipment (hand pallet trucks, forklifts, carts) with capacity, pack stations, docks/ramps.
+- **Time models**: travel/driving times, handling times (grab, place, scan, pack) as distributions or from data.
+- **State machines** for order, order line, load unit, task → clean event derivation.
 
-### 4.3 Prozesse (SimPy-Prozesse)
+### 4.3 Processes (SimPy processes)
 
-1. **Wareneingang**: Anlieferung → Dock → Entladen → Prüfung/Erfassung → Bereitstellung.
-2. **Einlagerung (Putaway)**: Aufgabe erzeugen → Ressource zuweisen → Transport → Platz wählen (Strategie) → Einlagern.
-3. **Lager**: Bestandsführung pro Platz, Nachschub, Umlagerung, Inventur-Events (später).
-4. **Auslagerung/Kommissionierung**: Auftragsfreigabe → Pick-Aufgaben (Strategie: Einzel/Batch/Zone/Welle) → Wegeplanung → Pick → Abgabe.
-5. **Packen**: Pack-Station, Konsolidierung, Verpackungsauswahl, Etikett.
-6. **Warenausgang**: Staging, Verladung, Abfahrt (Carrier-Cut-offs).
-7. **Retouren**: Annahme → Prüfung → Entscheidung (Wiedereinlagern / Aufarbeiten / Entsorgen) → zurück in Kreislauf.
+1. **Goods receiving**: delivery → dock → unloading → inspection/registration → staging.
+2. **Putaway**: create task → assign resource → transport → choose slot (strategy) → store.
+3. **Storage**: stock keeping per slot, replenishment, relocation, stocktaking events (later).
+4. **Retrieval/picking**: order release → pick tasks (strategy: single/batch/zone/wave) → route planning → pick → drop-off.
+5. **Packing**: pack station, consolidation, packaging selection, label.
+6. **Shipping**: staging, loading, departure (carrier Cut-offs).
+7. **Returns**: receipt → inspection → decision (restock / refurbish / dispose) → back into the cycle.
 
-Alle Prozesse laufen über **Tasks**: ein gemeinsamer Aufgabenpool, aus dem das Dispatching Aufgaben an Ressourcen vergibt. Das ist der zentrale Hebel für „verschiedene Dispatching-Regeln“.
+All processes run via **tasks**: a shared task pool from which dispatching assigns tasks to resources. This is the central lever for "different dispatching rules".
 
-### 4.4 Strategie-Interfaces
+### 4.4 Strategy interfaces
 
-| Interface | Entscheidung | Beispiele zum Vergleichen |
+| Interface | Decision | Examples to compare |
 |---|---|---|
-| `PutawayStrategy` | Wohin kommt Ware? | zufällig, nächster freier Platz, ABC/Umschlagshäufigkeit, volumen-/größenbasiert, Zonenzuordnung |
-| `DispatchingRule` | Welche Aufgabe bekommt welche Ressource? | FIFO, nächster Weg, Priorität/Deadline (EDD), Slack, Aufgabenbündelung |
-| `ReleaseScheduler` | Wann werden Aufträge freigegeben/gebündelt? | sofort, Wellen (zeit-/mengenbasiert), Batching, Cut-off-orientiert |
-| `PickRouting` | In welcher Reihenfolge/auf welchem Weg? | S-Form, Largest-Gap, Nearest-Neighbor, optimal (TSP) |
-| `ReplenishmentPolicy` | Wann/wie Nachschub? | Min/Max, Bedarfsgetrieben |
-| `ReturnsPolicy` | Retoure → Entscheidung | immer wiedereinlagern, nach Zustand/Quote |
-| `StaffingPolicy` | Personalplanung | feste Schichten, dynamische Umverteilung |
+| `PutawayStrategy` | Where does the goods go? | random, nearest free slot, ABC/turnover, volume/size-based, zone assignment |
+| `DispatchingRule` | Which task goes to which resource? | FIFO, shortest path, priority/deadline (EDD), slack, task bundling |
+| `ReleaseScheduler` | When are orders released/bundled? | immediately, waves (time/quantity-based), batching, Cut-off-oriented |
+| `PickRouting` | In which order/along which path? | S-shape, largest gap, nearest neighbor, optimal (TSP) |
+| `ReplenishmentPolicy` | When/how to replenish? | min/max, demand-driven |
+| `ReturnsPolicy` | Return → decision | always restock, by condition/rate |
+| `StaffingPolicy` | Staff planning | fixed shifts, dynamic reallocation |
 
-Registrierung per Name (`strategies/registry`), Auswahl im Szenario-YAML, eigene Strategien als einzelne Python-Datei hinzufügbar. Strategien bekommen eine **lesende Sicht** auf den Zustand (kein direkter Zugriff auf Interna).
+Registration by name (`strategies/registry`), selection in the scenario YAML, custom strategies can be added as a single Python file. Strategies get a **read-only view** of the state (no direct access to internals).
 
-## 5. Event-Log (zentrales Schema)
+## 5. Event log (central schema)
 
-Minimalfelder: `ts`, `event_type`, `entity_type`, `entity_id`, `from_state`, `to_state`, `location_id`, `resource_id`, `order_id`, `sku_id`, `qty`, `attrs (JSON)`.
-Zusätzlich periodische **Snapshots** (Positionen der Ressourcen, Belegung) für flüssiges Replay.
-Dasselbe Schema wird von den Realdaten-Importern gefüllt → direkter Vergleich.
-Schema wird versioniert (`schema_version`) und früh als Vertrag dokumentiert (`docs/event-schema.md`).
+Minimum fields: `ts`, `event_type`, `entity_type`, `entity_id`, `from_state`, `to_state`, `location_id`, `resource_id`, `order_id`, `sku_id`, `qty`, `attrs (JSON)`.
+Additionally periodic **snapshots** (resource positions, occupancy) for smooth replay.
+The same schema is filled by the real data importers → direct comparison.
+The schema is versioned (`schema_version`) and documented early as a contract (`docs/event-schema.md`).
 
-## 6. Benutzeroberfläche
+## 6. User interface
 
-Stufenweise:
+In stages:
 
-1. **UI-0 (Phase 1)**: Szenario wählen, Simulation starten, KPI-Tabelle + einfache Charts (Durchsatz, Auslastung, Durchlaufzeit).
-2. **UI-1**: 2D-Layoutansicht – Zonen, Lagerplätze (Füllgrad als Farbe), Ressourcen als bewegte Punkte, Aufträge als Icons; Zeitsteuerung (Play/Pause/Geschwindigkeit/Springen).
-3. **UI-2**: Inspektion – Klick auf Auftrag/Mitarbeiter/Platz → Historie, aktuelle Aufgabe; Warteschlangen-Panels; Engpass-Heatmap (Wege, Plätze).
-4. **UI-3**: Szenario-/Strategievergleich nebeneinander (A/B), Parameter live ändern, Sim-vs-Real-Overlay.
-5. **UI-4**: Layout-Editor (Zonen/Regale zeichnen) – optional, erst wenn sinnvoll.
+1. **UI-0 (phase 1)**: choose scenario, start simulation, KPI table + simple charts (throughput, utilization, lead time).
+2. **UI-1**: 2D layout view – zones, storage slots (fill level as color), resources as moving dots, orders as icons; time control (play/pause/speed/jump).
+3. **UI-2**: inspection – click on order/worker/slot → history, current task; queue panels; bottleneck heatmap (paths, slots).
+4. **UI-3**: side-by-side scenario/strategy comparison (A/B), change parameters live, sim-vs-real overlay.
+5. **UI-4**: layout editor (draw zones/racks) – optional, only when it makes sense.
 
-Technisch: Backend streamt Events/Snapshots per WebSocket; das Frontend ist eine reine Visualisierung des Event-Streams (derselbe Code für Live und Replay).
+Technically: the backend streams events/snapshots via WebSocket; the frontend is a pure visualization of the event stream (the same code for live and replay).
 
-## 7. Reale Daten
+## 7. Real data
 
-Drei Verwendungen, jeweils eigener Modus:
+Three uses, each with its own mode:
 
-1. **Replay/Nachbildung**: Reale Ankunfts-, Auftrags- und Retourendaten treiben die Simulation (statt Zufallsgenerator). Frage: „Wenn genau diese Last kam – verhält sich die Sim wie das echte Lager?“
-2. **Kalibrierung**: Aus Realdaten Verteilungen schätzen (Ankunftsraten, Auftragsgrößen, Pick-/Handlingzeiten, Wegegeschwindigkeiten), als Parameter ins Szenario schreiben.
-3. **Validierung**: Sim-KPIs und Zeitverläufe gegen Realwerte vergleichen (Durchlaufzeiten, Backlog, Auslastung, Verteilungstests, Fehlerkennzahlen). Ziel: dokumentierte Abweichungen, nicht nur „sieht gut aus“.
+1. **Replay/reproduction**: real arrival, order and return data drive the simulation (instead of the random generator). Question: "If exactly this load came in – does the simulation behave like the real warehouse?"
+2. **Calibration**: estimate distributions from real data (arrival rates, order sizes, pick/handling times, travel speeds) and write them into the scenario as parameters.
+3. **Validation**: compare simulation KPIs and time series against real values (lead times, backlog, utilization, distribution tests, error metrics). Goal: documented deviations, not just "looks good".
 
-Und optional ein **Strategie-Gegenprobe-Modus**: Real ablaufenden Prozess *exakt* nachspielen (Entscheidungen aus den Daten übernehmen), anschließend nur eine Strategie tauschen → saubere „Was-wäre-wenn“-Aussage.
+And optionally a **strategy cross-check mode**: replay the real process *exactly* (take decisions from the data), then swap just one strategy → clean "what-if" statement.
 
-Offen/ zu klären: Format der Realdaten (WMS-Export? Scannerdaten? Zeitstempelgenauigkeit?), Datenschutz, Lücken in den Daten. → Sobald Beispieldaten existieren, bauen wir den Importer gegen die echten Spalten.
+Open / to be clarified: format of the real data (WMS export? scanner data? timestamp precision?), data protection, gaps in the data. → As soon as sample data exists, we build the importer against the real columns.
 
 ## 8. KPIs
 
-- Durchsatz (Zeilen/Stunde, Aufträge/Tag), Durchlaufzeit je Prozessschritt und gesamt
-- Termintreue / Cut-off-Quote, Backlog
-- Ressourcenauslastung (Personal, Geräte, Docks, Packplätze), Wartezeiten/Queue-Längen
-- Wegstrecken, Leerfahrtenanteil
-- Lagerauslastung (Platz/Volumen), Platzbelegung nach Zonen
-- Retourenquote, Wiedereinlagerungszeit
-- Bestandsreichweite, Fehlmengen (wenn Nachschub modelliert)
+- Throughput (lines/hour, orders/day), lead time per process step and overall
+- On-time rate / Cut-off rate, backlog
+- Resource utilization (staff, equipment, docks, pack stations), waiting times/queue lengths
+- Travel distances, share of empty trips
+- Storage utilization (slots/volume), slot occupancy by zone
+- Return rate, restocking time
+- Stock coverage, shortages (if replenishment is modeled)
 
-Jede KPI ist eine Funktion über dem Event-Log → gleich für Sim und Realdaten berechenbar.
+Each KPI is a function over the event log → can be computed the same way for simulation and real data.
 
-## 9. Experimente
+## 9. Experiments
 
-- Mehrere Replikationen mit unterschiedlichen Seeds, Konfidenzintervalle.
-- Aufwärmphase (Warm-up) und Auswertungsfenster konfigurierbar.
-- Parameter-Sweeps (z. B. Personalstärke × Strategie), Ergebnis als Tabelle/Parquet.
-- Common Random Numbers für faire Strategievergleiche.
-- Spätere Option: Sensitivitätsanalyse, Optimierung der Strategieparameter.
+- Multiple replications with different seeds, confidence intervals.
+- Configurable warm-up phase and evaluation window.
+- Parameter sweeps (e.g. staffing level × strategy), results as table/Parquet.
+- Common random numbers for fair strategy comparisons.
+- Later option: sensitivity analysis, optimization of strategy parameters.
 
-## 10. Testen & Qualität
+## 10. Testing & quality
 
-- Unit-Tests für Modell, Strategien, Zeitmodelle.
-- **Invarianten-Tests** (hypothesis): Bestand nie negativ, kein Platz überbelegt, jede Ware genau an einem Ort, Auftragszustände nur legale Übergänge, Event-Log lückenlos.
-- Determinismus-Test (gleicher Seed ⇒ identisches Log).
-- Analytische Plausibilitätstests (z. B. einfache Warteschlange gegen M/M/1-Formel).
-- Golden-Master-Tests für Beispielszenarien.
+- Unit tests for model, strategies, time models.
+- **Invariant tests** (hypothesis): stock never negative, no slot over-occupied, each item in exactly one place, order states only make legal transitions, event log complete without gaps.
+- Determinism test (same seed ⇒ identical log).
+- Analytical plausibility tests (e.g. simple queue against the M/M/1 formula).
+- Golden master tests for example scenarios.
 - CI (GitHub Actions): ruff, mypy, pytest.
 
-## 11. Phasen / Meilensteine
+## 11. Phases / milestones
 
-**Phase 0 – Fundament** (klein, schnell)
-- Repo-Setup (uv, pyproject, ruff, mypy, pytest, CI), Paketgerüst, `docs/`.
-- Event-Log-Schema + Writer, RNG-Streams, Runner, Szenario-Loader.
-- *Ergebnis*: leere Sim läuft deterministisch und schreibt ein Log.
+**Phase 0 – Foundation** (small, fast)
+- Repo setup (uv, pyproject, ruff, mypy, pytest, CI), package skeleton, `docs/`.
+- Event log schema + writer, RNG streams, runner, scenario loader.
+- *Result*: an empty simulation runs deterministically and writes a log.
 
-**Phase 1 – Dünner vertikaler Schnitt**
-- Minimales Layout (1 Eingang, 1 Lagerzone, 1 Ausgang), wenige SKUs, 1 Stapler/Picker.
-- Wareneingang → Einlagerung → Auftrag → Pick → Versand, je eine einfache Strategie.
-- KPI-Basis, CLI-Report, UI-0.
-- *Ergebnis*: End-to-End-Durchlauf, sichtbar und getestet.
+**Phase 1 – Thin vertical slice**
+- Minimal layout (1 inbound, 1 storage zone, 1 outbound), a few SKUs, 1 forklift/picker.
+- Goods receiving → putaway → order → pick → shipping, one simple strategy each.
+- KPI basics, CLI report, UI-0.
+- *Result*: end-to-end run, visible and tested.
 
-**Phase 2 – Domänentiefe**
-- Wegegraph + Distanzen, Artikelgrößen/Platztypen, Ladeeinheiten, mehrere Ressourcentypen & Schichten.
-- Packbereich, Warenausgang mit Cut-offs, Retourenbereich inkl. Rückfluss ins Lager.
-- Aufgabenpool + Dispatching-Interface; Putaway-/Routing-Interfaces mit jeweils 2–3 Strategien.
-- UI-1 (2D-Live/Replay).
+**Phase 2 – Domain depth**
+- Path graph + distances, article sizes/slot types, load units, multiple resource types & shifts.
+- Packing area, shipping with Cut-offs, returns area including flow back into storage.
+- Task pool + dispatching interface; putaway/routing interfaces with 2–3 strategies each.
+- UI-1 (2D live/replay).
 
-**Phase 3 – Strategien & Experimente**
-- Release-/Wellen-/Batching-Scheduler, Nachschub, Slotting-Varianten.
-- Experiment-Runner, Replikationen, Vergleichsberichte, UI-3 (A/B-Vergleich).
+**Phase 3 – Strategies & experiments**
+- Release/wave/batching schedulers, replenishment, slotting variants.
+- Experiment runner, replications, comparison reports, UI-3 (A/B comparison).
 
-**Phase 4 – Realdaten**
-- Importer für echte Datenquelle(n), kanonisches Mapping.
-- Replay-Modus, Kalibrierung, Validierungsbericht Sim↔Real, Gegenprobe-Modus.
+**Phase 4 – Real data**
+- Importer(s) for real data source(s), canonical mapping.
+- Replay mode, calibration, validation report sim↔real, cross-check mode.
 
-**Phase 5 – Ausbau**
-- UI-2/UI-4 (Inspektion, Layout-Editor), Störungen (Ausfälle, Krankheit, Stoßzeiten), Optimierer, Performance-Tuning für große Szenarien.
+**Phase 5 – Expansion**
+- UI-2/UI-4 (inspection, layout editor), disruptions (breakdowns, sickness, peak times), optimizer, performance tuning for large scenarios.
 
-Jede Phase endet mit lauffähigem Stand, Tests und kurzer Doku; wir passen den Plan nach jeder Phase an.
+Each phase ends with a working state, tests and short documentation; we adjust the plan after each phase.
 
-## 12. Risiken
+## 12. Risks
 
-| Risiko | Gegenmaßnahme |
+| Risk | Countermeasure |
 |---|---|
-| Überdesign vor dem ersten Lauf | Phase 1 bewusst dünn; Interfaces erst extrahieren, wenn 2 Implementierungen existieren |
-| Sim ≠ Realität (Detailgrad unpassend) | früh Realdaten sichten; Detailgrad an verfügbaren Daten ausrichten |
-| Performance bei vielen Artikeln/Plätzen | Indizes/Spatial-Lookups für Platzwahl, Wegedistanzen vorberechnen (Matrix/Cache), Profiling ab Phase 2 |
-| UI koppelt sich an Sim-Interna | UI liest nur Event-Stream/Snapshots |
-| Nicht reproduzierbare Ergebnisse | Seeds, versionierte Szenarien, Determinismus-Test in CI |
-| Datenqualität der Realdaten | Importer mit Validierungsbericht; Lücken explizit modellieren |
+| Over-engineering before the first run | Keep phase 1 deliberately thin; extract interfaces only once 2 implementations exist |
+| Simulation ≠ reality (unsuitable level of detail) | Review real data early; align the level of detail with the available data |
+| Performance with many articles/slots | Indexes/spatial lookups for slot selection, precompute path distances (matrix/cache), profiling from phase 2 |
+| UI couples to simulation internals | UI reads only the event stream/snapshots |
+| Non-reproducible results | Seeds, versioned scenarios, determinism test in CI |
+| Data quality of real data | Importer with validation report; model gaps explicitly |
 
-## 13. Entscheidungen (aus der Abstimmung)
+## 13. Decisions (from the review)
 
-1. **SimPy** statt SymPy – bestätigt.
-2. **Realdaten**: existieren noch nicht → synthetischer Generator (`data/synthetic.py`) erzeugt dieselben Tabellen, die später ein Importer für echte Daten liefern muss (`Workload`).
-3. **Wegegraph** mit Distanzen – umgesetzt.
-4. **UI**: Streamlit-Dashboard, lokal, mit **2D-Animation** (Plotly-Frames) – umgesetzt.
-5. **Zielgröße**: 1 Monat, ~10.000 Aufträge, ~10.000 Lagerplätze (Default-Szenario `scenarios/baseline.yaml`, Lauf ≈ 5 s).
-6. **Stapler** als Gerät, das bedient werden muss (Fahrer + Stapler-Pool); Rest manuell.
-7. Code Englisch, UI/Doku Deutsch. Ergebnisse werden direkt committet und gepusht.
+1. **SimPy** instead of SymPy – confirmed.
+2. **Real data**: does not exist yet → a synthetic generator (`data/synthetic.py`) produces the same tables that an importer for real data will later have to deliver (`Workload`).
+3. **Path graph** with distances – implemented.
+4. **UI**: Streamlit dashboard, local, with **2D animation** (Plotly frames) – implemented.
+5. **Target size**: 1 month, ~10,000 orders, ~10,000 storage slots (default scenario `scenarios/baseline.yaml`, run ≈ 5 s).
+6. **Forklift** as equipment that has to be operated (driver + forklift pool); everything else manual.
+7. Code, UI and documentation in English. Results are committed and pushed directly.
 
 ## 14. Status
 
-- [x] Phase 0: Gerüst, Event-Log (`docs/event-schema.md`), RNG-Streams, Szenario-Loader, Tests
-- [x] Phase 1: Durchlauf Eingang → Einlagerung → Pick → Pack → Versand, Retouren, Schichten, KPIs, CLI, Dashboard (KPIs, 2D-Ansicht, Strategievergleich)
-- [x] Phase 2: begrenzte Packplätze, Gangstaus (Kapazität je Gang), Reserve-/Vorderlager mit Nachschub, Gefahrgut-Zone
-- [x] Phase 3: Batching (Cart-Volumen), Zonen-Dispatching, downstream_first, same_sku-Einlagerung, Replikationen + Konfidenzintervalle + gepaarte Vergleiche (`warehousesim sweep`)
-- [x] Phase 4: WMS-CSV-Import mit Bereinigungsbericht, Replay, Kalibrierung der Handlingzeiten, Validierung (KS, MAPE, Aufgabendauern), Entscheidungs-Replay Einlagerung, Fake-Real-Datensatz (`docs/real-data.md`)
-- [x] Phase 5: Inspektion (Auftrag, Mitarbeiter-Gantt, Heatmaps), parametrischer Layout-Editor mit Vorschau, Störungen (Stapler-Ausfall, Abwesenheit, Nachfragespitze), Personal-Optimierer, schnellerer Event-Aufbau (Monat ≈ 3,6 s)
+- [x] Phase 0: skeleton, event log (`docs/event-schema.md`), RNG streams, scenario loader, tests
+- [x] Phase 1: flow inbound → putaway → pick → pack → shipping, returns, shifts, KPIs, CLI, dashboard (KPIs, 2D view, strategy comparison)
+- [x] Phase 2: limited pack stations, aisle congestion (capacity per aisle), reserve/forward storage with replenishment, hazmat zone
+- [x] Phase 3: batching (cart volume), zone dispatching, downstream_first, same_sku putaway, replications + confidence intervals + paired comparisons (`warehousesim sweep`)
+- [x] Phase 4: WMS CSV import with cleaning report, replay, calibration of handling times, validation (KS, MAPE, task durations), putaway decision replay, fake real data set (`docs/real-data.md`)
+- [x] Phase 5: inspection (order, worker Gantt, heatmaps), parametric layout editor with preview, disruptions (forklift breakdown, absence, demand surge), staffing optimizer, faster event construction (one month ≈ 3.6 s)
 
-Einlagerstrategien: random, nearest, same_sku, abc (A nah am Packplatz), full_turnover (Einzelrang je Artikel, statisch mit Vorwissen), full_turnover_dynamic (Rang nur aus bisherigen Picks), replay.
+Putaway strategies: random, nearest, same_sku, abc (A close to the pack station), full_turnover (individual rank per article, static with prior knowledge), full_turnover_dynamic (rank only from past picks), replay.
 
-Artikelgrößen: je Artikel Länge/Breite/Höhe (Volumen daraus abgeleitet); Lagerplätze haben Maße (S/M/L), ein Artikel darf nur dort liegen, wo er maßlich passt. Übergroße Artikel (ca. 3 %) lagern nur im eigenen Übergrößen-Bereich (Bodenplätze), werden per Stapler gepickt (Aufgabe `pick_forklift`) und mit dem Rest des Auftrags am Packplatz zusammengeführt.
+Article sizes: length/width/height per article (volume derived from them); storage slots have dimensions (S/M/L), and an article may only be stored where it fits dimensionally. Oversize articles (approx. 3 %) are stored only in their own oversize area (floor slots), are picked by forklift (task `pick_forklift`) and are consolidated with the rest of the order at the pack station.
 
-- [x] Phase 6: Lagerbereiche und Prozesse
-  - **Racking** (erste 3 Gänge, Palettenplätze, Stapler + Fahrer) und **Shelf** (kleine Plätze S/M, manuell, Gefahrgut-Gang) plus Übergrößen-Bereich; `layout.racking_aisles`.
-  - **Wareneingang vom LKW:** Shelf-Artikel werden **depalletiert** (Aufgabe `depalletize`, Rolle `receiver`) und portionsweise ins Shelf gebracht (`putaway_shelf`), solange das Shelf weniger als `forward_cover_days` Bedarf hält; sonst bleibt die Palette im Racking (Reserve, Nachschub per Stapler). Racking-Artikel (`racking`-Flag oder zu groß fürs Shelf) und Übergrößen kommen immer als **ungeöffnete Palette** per Stapler ins Racking.
-  - **Schwere Teile** (`heavy_kg`): Team-Pick – zwei Picker mit **Trolley** (`pick_team`, Ressource `trolleys`); der Helfer läuft mit und ist in der Zeit belegt (`assist`).
-  - **Racking-/Übergrößen-Picks** per Stapler (`pick_forklift`).
-  - **Auslagern:** Kundenaufträge → packen → Versand zum Cut-off. **Produktionsaufträge** (`kind=production`) werden in **Gitterboxen** gesammelt (Ressource `gitterboxen`, Wartezeit `gb_wait`) und per Stapler zur Produktion gefahren (`deliver`, `layout.prod_distance`).
-  - KPIs je Auftragsart (`on_time_rate_production`, `lead_time_h_mean_customer` …), Team-/Stapler-Picks, Depalettierungen.
+- [x] Phase 6: storage areas and processes
+  - **Racking** (first 3 aisles, pallet slots, forklift + driver) and **Shelf** (small slots S/M, manual, hazmat aisle) plus oversize area; `layout.racking_aisles`.
+  - **Goods receiving from the truck:** Shelf articles are **depalletized** (task `depalletize`, role `receiver`) and brought to the Shelf in portions (`putaway_shelf`) as long as the Shelf holds less than `forward_cover_days` of demand; otherwise the pallet stays in the Racking (reserve, replenishment by forklift). Racking articles (`racking` flag or too large for the Shelf) and oversize articles always go into the Racking by forklift as an **unopened pallet**.
+  - **Heavy parts** (`heavy_kg`): team pick – two pickers with a **trolley** (`pick_team`, resource `trolleys`); the helper walks along and is occupied for that time (`assist`).
+  - **Racking/oversize picks** by forklift (`pick_forklift`).
+  - **Outbound:** customer orders → pack → shipping at the Cut-off. **Production orders** (`kind=production`) are collected in **Gitterboxen** (wire-mesh boxes) (resource `gitterboxen`, waiting time `gb_wait`) and driven to production by forklift (`deliver`, `layout.prod_distance`).
+  - KPIs per order type (`on_time_rate_production`, `lead_time_h_mean_customer` …), team/forklift picks, depalletizations.
 
-Bekannte Vereinfachungen: keine Wegekapazität/Staus, Packer ohne separate Stationen, Trolley/Gitterbox ohne Wege (nur Anzahl), Depalettierplatz unbegrenzt (nur Personal), Versand nur zu einem täglichen Cut-off, Lager nur ~5 % gefüllt (synthetische Last klein gegen 10.000 Plätze).
+Known simplifications: no path capacity/congestion, packers without separate stations, trolley/Gitterbox without travel (count only), depalletizing area unlimited (staff only), shipping only at one daily Cut-off, storage only ~5 % full (synthetic load small compared to 10,000 slots).

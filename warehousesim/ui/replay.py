@@ -33,6 +33,22 @@ class Replay:
         np.add.at(cap, layout.slot_node, layout.slot_vol)
         self.cap = cap
 
+        slot_events = ev[ev.event.isin([
+            "stock_init", "stored", "replenished", "picked", "replen_out"
+        ])].copy()
+        slot_events = slot_events.dropna(subset=["slot", "sku"])
+        slot_events["slot"] = slot_events["slot"].astype(int)
+        slot_events["qty"] = slot_events["qty"].fillna(0).astype(float)
+        inventory_events: dict[int, dict[str, list]] = {}
+        for slot, group in slot_events.groupby("slot"):
+            for sku, sku_group in group.groupby("sku"):
+                delta = np.where(sku_group.event.isin(["picked", "replen_out"]), -1.0, 1.0)
+                cum = np.cumsum(delta * sku_group.qty.to_numpy(float))
+                inventory_events.setdefault(int(slot), {})[str(sku)] = (
+                    sku_group.ts.to_numpy(float), cum
+                )
+        self.inventory_events = inventory_events
+
     def positions(self, t: float) -> pd.DataFrame:
         rows = []
         for w in self.workers:
@@ -45,16 +61,17 @@ class Replay:
 
     def _pos(self, w, t):
         lay = self.lay
+        xy = getattr(lay, "visual_xy", lay.xy)
         if w not in self.moves:
-            return tuple(lay.xy[self.home[w]])
+            return tuple(xy[self.home[w]])
         ts, dur, a, b = self.moves[w]
         i = np.searchsorted(ts, t, side="right") - 1
         if i < 0:
-            return tuple(lay.xy[a[0]])
+            return tuple(xy[a[0]])
         if t >= ts[i] + dur[i]:
-            return tuple(lay.xy[b[i]])
+            return tuple(xy[b[i]])
         path = lay.path(int(a[i]), int(b[i]))
-        pts = lay.xy[list(path)]
+        pts = xy[list(path)]
         seg = np.hypot(*np.diff(pts, axis=0).T)
         target = (t - ts[i]) / dur[i] * seg.sum()
         c = np.concatenate([[0], np.cumsum(seg)])
@@ -62,6 +79,51 @@ class Replay:
         f = (target - c[k]) / seg[k] if seg[k] > 0 else 0
         p = pts[k] + f * (pts[k + 1] - pts[k])
         return float(p[0]), float(p[1])
+
+    def slot_inventory(self, slot: int, t: float) -> dict[str, int]:
+        result: dict[str, int] = {}
+        for sku, (times, quantities) in self.inventory_events.get(slot, {}).items():
+            i = np.searchsorted(times, t, side="right") - 1
+            quantity = int(max(0, quantities[i])) if i >= 0 else 0
+            if quantity > 0:
+                result[sku] = quantity
+        return result
+
+    def shelf_sublocation_states(self, t: float, count: int | None = None) -> list[dict]:
+        storage_names = [name for name, meta in self.lay.meta.items() if meta["zone"] == "storage"]
+        states = []
+        for name in storage_names:
+            node = self.lay.index[name]
+            slots = [slot for slot, slot_node in enumerate(self.lay.slot_node) if slot_node == node]
+            resolved = self.lay.resolved_sublocations(name) if hasattr(self.lay, "resolved_sublocations") else None
+            location_count = len(resolved) if resolved else 1
+            if hasattr(self.lay, "slot_sublocation_names"):
+                grouped_slots = [[] for _ in range(location_count)]
+                for slot in slots:
+                    sublocation_name = self.lay.slot_sublocation_names.get(int(slot), "")
+                    if "-" in sublocation_name:
+                        sublocation_index = int(sublocation_name.rsplit("-", 1)[1])
+                        if sublocation_index <= location_count:
+                            grouped_slots[sublocation_index - 1].append(slot)
+            else:
+                grouped_slots = np.array_split(slots, location_count) if slots else [[] for _ in range(location_count)]
+            for sublocation_index, sublocation_slots in enumerate(grouped_slots, start=1):
+                article_quantities: dict[str, int] = {}
+                for slot in sublocation_slots:
+                    for sku, quantity in self.slot_inventory(int(slot), t).items():
+                        article_quantities[sku] = article_quantities.get(sku, 0) + quantity
+                primary_sku = max(article_quantities, key=article_quantities.get) if article_quantities else None
+                article_count = article_quantities.get(primary_sku, 0) if primary_sku else 0
+                article_quantities = {primary_sku: article_count} if primary_sku else {}
+                states.append({
+                    "node_name": name,
+                    "id": f"{name}-{sublocation_index}",
+                    "article_id": primary_sku,
+                    "article_ids": sorted(article_quantities),
+                    "article_count": article_count,
+                    "empty": article_count == 0,
+                })
+        return states
 
     def fill(self, t: float) -> np.ndarray:
         out = np.zeros(len(self.lay.names))

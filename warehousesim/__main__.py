@@ -76,7 +76,7 @@ def experiments_cmd(a):
     plan = read_plan(a.plan)
     runs, errors = build_runs(plan, Scenario.from_yaml(a.base))
     if errors:
-        print("Plan ungültig:\n  " + "\n  ".join(errors))
+        print("Invalid plan:\n  " + "\n  ".join(errors))
         raise SystemExit(1)
     print(f"{len(runs)} runs, {sum(len(r.seeds) for r in runs)} simulations")
     df = execute(runs, progress=lambda f, m: print(f"[{f:4.0%}] {m}", flush=True), processes=a.parallel)
@@ -86,9 +86,9 @@ def experiments_cmd(a):
     if a.out:
         out = Path(a.out)
         out.mkdir(parents=True, exist_ok=True)
-        df.to_csv(out / "einzellaeufe.csv", index=False)
-        summ.to_csv(out / "zusammenfassung.csv", index=False)
-        (out / "ergebnisse.xlsx").write_bytes(results_xlsx(plan, summ, df))
+        df.to_csv(out / "runs.csv", index=False)
+        summ.to_csv(out / "summary.csv", index=False)
+        (out / "results.xlsx").write_bytes(results_xlsx(plan, summ, df))
         print("results in", out)
 
 

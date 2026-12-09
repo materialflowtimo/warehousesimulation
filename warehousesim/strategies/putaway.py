@@ -12,9 +12,13 @@ class _Fit(PutawayStrategy):
     def _cands(self, sim, hu):
         sku, tier = hu["sku"], sim.tier_of(hu)
         enough = sim.inv.free >= hu["volume"] - 1e-9
-        idx = np.flatnonzero(enough & sim.slot_ok(sku, tier))
+        compatible = np.array([
+            sim.inv.slot_accepts(slot, sku)
+            for slot in range(len(enough))
+        ])
+        idx = np.flatnonzero(enough & compatible & sim.slot_ok(sku, tier))
         if idx.size == 0 and not hu.get("strict") and sim.area[sku] == "shelf":
-            idx = np.flatnonzero(enough & sim.slot_ok(sku, "forward" if tier == "reserve" else "reserve"))
+            idx = np.flatnonzero(enough & compatible & sim.slot_ok(sku, "forward" if tier == "reserve" else "reserve"))
         if idx.size == 0:
             return idx, None
         free = sim.inv.free
@@ -92,6 +96,7 @@ class ReplayPutaway(_Fit):
         self.fallback = NearestPutaway()
 
     def choose(self, sim, hu):
+        hu["replay"] = True
         node = sim.layout.index.get(self.target.get(str(hu.get("key"))))
         if node is not None:
             idx, waste = self._cands(sim, hu)
