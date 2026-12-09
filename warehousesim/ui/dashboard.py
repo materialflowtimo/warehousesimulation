@@ -405,6 +405,8 @@ with tab_anim:
                    f"PDF scale: {PLAN_REFERENCE_METRES:.0f} m = {PLAN_REFERENCE_PIXELS:.0f} px "
                    f"({DEFAULT_PLAN_METRES_PER_PIXEL:.6f} m/px).")
         plan_path = Path(__file__).resolve().parents[2] / "assets" / "warehouse_layout.png"
+        if not plan_path.exists():                       # generic sketch (tools/make_layout_sketch.py) as fallback
+            plan_path = plan_path.with_name("warehouse_layout_sketch.png")
         shelf_candidates = [n for n in layout.names if layout.meta[n]["zone"] == "storage"]
         walking_candidates = [n for n in layout.names if layout.meta[n]["zone"] in ("walking", "crossaisle")]
         zone_candidates = [n for n in layout.names if layout.meta[n]["zone"] in
@@ -669,9 +671,9 @@ with tab_anim:
             st.info(f"Selected image coordinate: ({selected_xy[0]}, {selected_xy[1]})")
 
         if method == "Shelf row":
-            shelf_columns = sorted({layout.meta[n]["aisle"] + 1 for n in shelf_candidates})
+            shelf_columns = sorted({layout.meta[n]["column"] + 1 for n in shelf_candidates})
             column = st.selectbox("Shelf aisle", shelf_columns)
-            nodes = [n for n in shelf_candidates if layout.meta[n]["aisle"] + 1 == column]
+            nodes = [n for n in shelf_candidates if layout.meta[n]["column"] + 1 == column]
             nodes = sorted(nodes, key=lambda n: layout.meta[n]["pos"])
             start_x = st.number_input("Start X", min_value=0.0, max_value=3370.0,
                                       value=float(st.session_state.get("cal_start", (nodes[0], (0.0, 0.0)))[1][0]),
@@ -960,8 +962,8 @@ with tab_lay:
         sx += [layout.xy[ia, 0], layout.xy[ib, 0], None]
         sy += [layout.xy[ia, 1], layout.xy[ib, 1], None]
     fig = go.Figure([go.Scatter(x=sx, y=sy, mode="lines", line=dict(color="#bbb", width=1), hoverinfo="skip"),
-                     go.Scatter(x=nd.x, y=nd.y, mode="markers+text", text=[n if z not in ("storage", "aisle", "crossaisle") else "" for n, z in zip(nd.name, nd.zone)],
-                                textposition="top center", marker=dict(size=6, color=["#257de0" if z == "storage" else "#9aa0a6" if z in ("aisle", "crossaisle") else "#e8710a" for z in nd.zone]),
+                     go.Scatter(x=nd.x, y=nd.y, mode="markers+text", text=[n if z not in ("storage", "walking", "crossaisle") else "" for n, z in zip(nd.name, nd.zone)],
+                                textposition="top center", marker=dict(size=6, color=["#257de0" if z == "storage" else "#9aa0a6" if z in ("walking", "crossaisle") else "#e8710a" for z in nd.zone]),
                                 hovertext=nd.name)])
     fig.update_layout(height=560, showlegend=False, yaxis=dict(autorange="reversed", scaleanchor="x"), margin=dict(l=0, r=0, t=10, b=0))
     c = st.columns(4)

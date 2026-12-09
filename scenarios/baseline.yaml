@@ -4,14 +4,22 @@ drain_days: 2  # Nachlauftage nach der letzten Ankunft, damit Aufträge fertig w
 layout:
   aisles: 10  # Anzahl Gänge
   positions: 25  # Positionen (Knoten) je Gang
+  building_plan: false
+  plan_location_map: assets/shelf_locations.json
   aisle_spacing: 4.0  # Abstand der Gänge [m]
   position_spacing: 2.5  # Abstand der Positionen im Gang [m]
   racking_aisles: 3  # Die ersten n Gänge sind Racking (große Regale, Stapler + Fahrer)
   racking_slots_per_bay: 10  # Palettenplätze je Racking-Fach (Bay)
+  racking_slots_per_node: null
   # Shelf-Plätze (klein, manuell) je Fach und Typ
   shelf_slots_per_bay:
     S: 14
     M: 10
+  shelf_slots_per_node: null
+  shelf_sublocations_per_node: 2
+  shelf_sublocation_dims_cm:
+  - [100.0, 60.0, 66.0]
+  - [100.0, 60.0, 66.0]
   bay_sides: 2  # Fächer je Wegpunkt: 2 = links und rechts vom Gang, 1 = nur eine Seite
   bay_offset: 1.2  # Abstand Fach zum Weg [m] (Greifweg)
   access_span: 0  # Ein Fach ist vom Wegpunkt davor und so vielen Nachbarpunkten je Seite erreichbar (0 = nur direkt davor)
@@ -27,7 +35,7 @@ layout:
     R: [120.0, 80.0, 160.0]
   hazmat_aisles: 1  # Die letzten n Gänge sind Gefahrgut-Gänge
   oversize_nodes: 8  # Positionen im Übergrößen-Bereich
-  oversize_places_per_node: 6  # Bodenplätze je Position
+  oversize_places_per_node: 14  # Bodenplätze je Position
   oversize_volume: 24000.0  # Volumen je Übergrößen-Platz [Liter]
   oversize_dims: [400.0, 200.0, 300.0]  # Maße je Übergrößen-Platz [cm]
   prod_distance: 150.0  # Weg von der Gitterbox-Bereitstellung zur Produktion [m]

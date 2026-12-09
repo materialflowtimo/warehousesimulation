@@ -27,6 +27,16 @@ class Inventory:
         self.free[slot] -= volume
         assert self.free[slot] >= -1e-6, "slot overfilled"
 
+    def compatible_mask(self, sku: str) -> np.ndarray:
+        """Boolean mask of slots that may take `sku` (empty, or already holding / reserved for this SKU)."""
+        m = np.ones(len(self.free), dtype=bool)
+        for slot, other in self.slot_sku.items():
+            if other != sku:
+                m[slot] = False
+        for slot, other in self.pending_sku.items():
+            m[slot] = other == sku
+        return m
+
     def sublocation_name(self, slot: int) -> str | None:
         if hasattr(self.layout, "slot_sublocation_names"):
             return self.layout.slot_sublocation_names.get(slot)

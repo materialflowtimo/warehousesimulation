@@ -60,7 +60,7 @@ def worker_gantt(ev: pd.DataFrame, worker: str, day: int):
 
 def pick_heatmap(ev: pd.DataFrame, lay: Layout):
     p = ev[ev.event == "picked"].node.value_counts()
-    A, P = lay.cfg.aisles, lay.cfg.positions
+    A, P = lay.walk_aisles, lay.cfg.positions
     z = np.zeros((P, A))
     for name, n in p.items():
         m = lay.meta[name]
@@ -75,4 +75,4 @@ def pick_heatmap(ev: pd.DataFrame, lay: Layout):
 def aisle_wait_by_aisle(ev: pd.DataFrame, lay: Layout) -> pd.DataFrame:
     w = ev[ev.event == "aisle_wait"]
     a = w.node.map(lambda n: lay.meta[n]["aisle"] + 1)
-    return w.groupby(a).duration.sum().div(3600).reindex(range(1, lay.cfg.aisles + 1), fill_value=0).rename("Wartestunden").to_frame()
+    return w.groupby(a).duration.sum().div(3600).reindex(range(1, lay.walk_aisles + 1), fill_value=0).rename("Wartestunden").to_frame()

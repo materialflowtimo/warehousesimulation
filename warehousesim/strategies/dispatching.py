@@ -48,7 +48,7 @@ class Zone(DispatchingRule):
 
     def select(self, sim, worker, tasks):
         lay = sim.layout
-        n = lay.cfg.aisles
+        n = lay.walk_aisles
         mine = int("".join(c for c in worker.id if c.isdigit()) or 0) % self.zones
 
         def band(t):

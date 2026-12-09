@@ -101,7 +101,7 @@ class Warehouse:
         self._dyn_pct: dict[str, float] = {}
         self._dyn_t = -1e18
         self.pack_stations = simpy.Resource(self.env, sc.pack_stations)
-        self.aisles = ([simpy.Resource(self.env, sc.aisle_capacity) for _ in range(sc.layout.aisles)]
+        self.aisles = ([simpy.Resource(self.env, sc.aisle_capacity) for _ in range(self.layout.walk_aisles)]
                        if sc.aisle_capacity > 0 else None)
 
         self.docks = simpy.Resource(self.env, sc.docks)
@@ -205,8 +205,8 @@ class Warehouse:
 
     def _goto(self, w: Worker, dst: int, speed: float):
         """Move through walk nodes; in plan mode, shelf nodes are graph leaves off the aisle path."""
-        if not self.layout.cfg.building_plan:
-            dst = self.layout.walk_node_for(dst)
+        if dst in self.layout.bay_access:                # shelf bays are only reachable from walkway access nodes
+            dst = self.layout.access_node(w.node, dst)
         a = int(self.layout.aisle_of[dst])
         if a != w.aisle:
             self._leave(w)
@@ -258,14 +258,15 @@ class Warehouse:
                 rem -= q
             for q, tier in parts:
                 vol = q * uv
-                compatible = np.array([self.inv.slot_accepts(slot, sku) for slot in range(len(self.inv.free))])
+                compatible = self.inv.compatible_mask(sku)
                 idx = np.flatnonzero((self.inv.free >= vol) & compatible & self.slot_ok(sku, tier))
                 if idx.size == 0 and self.area[sku] == "shelf":
                     idx = np.flatnonzero((self.inv.free >= vol) & compatible & self.slot_ok(sku, "forward" if tier == "reserve" else "reserve"))
                 if idx.size == 0:
                     self.inv.overflow[sku] += q
                     continue
-                slot = int(rng.choice(idx))
+                own = [i for i in idx if int(i) in self.inv.sku_slots.get(sku, {})]   # keep a SKU together
+                slot = int(rng.choice(own if own else idx))
                 self.inv.claim_space(slot, vol, sku)
                 self.inv.add(slot, sku, q)
                 self.log.emit(0.0, "stock_init", "slot", slot, node=lay.names[lay.slot_node[slot]],

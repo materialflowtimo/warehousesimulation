@@ -27,7 +27,7 @@ def test_location_category_and_sublocation_override_resolution():
                               racking_aisles=0, hazmat_aisles=0, oversize_nodes=0,
                               shelf_slots_per_node={"S": 0, "M": 1}))
 
-    bay_name = "B0_0L"
+    bay_name = "A1_1"
     assert len(lay.resolved_sublocations(bay_name)) == 2
 
     lay.location_sublocation_overrides[bay_name] = [
@@ -66,19 +66,19 @@ def test_shelf_sublocations_report_article_and_quantity():
     lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
                               hazmat_aisles=0, oversize_nodes=0,
                               shelf_slots_per_node={"S": 0, "M": 1}))
-    node = lay.index["B0_0L"]
+    node = lay.index["A1_1"]
     slots = [slot for slot, slot_node in enumerate(lay.slot_node) if slot_node == node]
     ev = pd.DataFrame([
-        {"ts": 0.0, "event": "stock_init", "worker": None, "node": "B0_0L",
+        {"ts": 0.0, "event": "stock_init", "worker": None, "node": "A1_1",
          "node_to": None, "sku": "SKU-A", "qty": 7, "slot": slots[0], "volume": 700,
          "duration": 0.0, "info": None},
-        {"ts": 50.0, "event": "picked", "worker": "picker1", "node": "B0_0L",
+        {"ts": 50.0, "event": "picked", "worker": "picker1", "node": "A1_1",
          "node_to": None, "sku": "SKU-A", "qty": 3, "slot": slots[0], "volume": 300,
          "duration": 0.0, "info": None},
     ])
     rp = Replay(ev, lay)
     states = rp.shelf_sublocation_states(20.0)
-    node_states = [state for state in states if state["node_name"] == "B0_0L"]
+    node_states = [state for state in states if state["node_name"] == "A1_1"]
 
     assert node_states[0]["article_id"] == "SKU-A"
     assert node_states[0]["article_count"] == 7
@@ -86,7 +86,7 @@ def test_shelf_sublocations_report_article_and_quantity():
     assert node_states[1]["article_count"] == 0
 
     picked_states = rp.shelf_sublocation_states(100.0)
-    picked_node_states = [state for state in picked_states if state["node_name"] == "B0_0L"]
+    picked_node_states = [state for state in picked_states if state["node_name"] == "A1_1"]
     assert picked_node_states[0]["article_count"] == 4
 
 
@@ -104,18 +104,18 @@ def test_detailed_view_maps_storage_fill_by_storage_subset():
 def test_bay_storage_is_reached_from_walkway_nodes():
     lay = Layout(LayoutConfig(aisles=5, positions=8, racking_aisles=2, access_span=1,
                               shelf_slots_per_bay={"S": 0, "M": 1}))
-    bay = lay.index["B3_4L"]
+    bay = lay.index["A7_5"]
     access = lay.walk_node_for(bay)
     assert bay != access
     assert lay.meta[lay.names[bay]]["zone"] == "storage"
-    assert lay.meta[lay.names[access]]["zone"] in ("aisle", "crossaisle")
+    assert lay.meta[lay.names[access]]["zone"] in ("walking", "crossaisle")
     assert lay.names[access] in {lay.names[a] for a, _ in lay.bay_access[bay]}
 
 
 def test_per_location_sublocation_dimensions_resolve():
     lay = Layout(LayoutConfig(aisles=5, positions=8, racking_aisles=0,
                               shelf_slots_per_bay={"S": 0, "M": 1}))
-    bay = "B3_4L"
+    bay = "A7_5"
     lay.location_sublocation_overrides[bay] = [
         {"category": "standard", "width_cm": 120.0, "length_cm": 50.0, "height_cm": 70.0},
         {"category": "standard", "width_cm": 80.0, "length_cm": 40.0, "height_cm": 60.0},
@@ -129,8 +129,8 @@ def test_per_location_sublocation_dimensions_resolve():
 def test_layout_connected_and_sized():
     lay = Layout(LayoutConfig())
     area = {a: int((lay.slot_area == a).sum()) for a in ("shelf", "racking", "oversize")}
-    assert area == {"shelf": 8400, "racking": 1500, "oversize": 48} and lay.n_slots == 9_948
-    assert lay.slot_oversize.sum() == 48 and lay.GB != lay.PROD
+    assert area == {"shelf": 8400, "racking": 1500, "oversize": 112} and lay.n_slots == 10_012
+    assert lay.slot_oversize.sum() == 112 and lay.GB != lay.PROD
     assert np.isfinite(lay.D).all()
     assert lay.dist(lay.IN, lay.PACK) > 0
     p = lay.path(lay.IN, lay.RET)
@@ -143,13 +143,13 @@ def test_merged_layout_walk_graph_keeps_bays_connected():
     assert lay.graph
     assert lay.walk_graph
     assert all(b in lay.bay_access for b in lay.bay_access)
-    assert lay.names[lay.walk_node_for(lay.index["B3_4L"])] in {"A3_3", "A3_4", "A3_5"}
+    assert lay.names[lay.walk_node_for(lay.index["A7_5"])] in {"W4_4", "W4_5", "W4_6"}
 
 
 def test_bay_category_assignment_is_persistent(tmp_path):
     lay = Layout(LayoutConfig(aisles=5, positions=8, racking_aisles=0,
                               shelf_slots_per_bay={"S": 0, "M": 1}))
-    bay = "B3_4L"
+    bay = "A7_5"
     lay.location_category_assignments[bay] = "wide"
     lay.location_sublocation_overrides[bay] = [
         {"category": "wide", "width_cm": 180.0, "length_cm": 60.0, "height_cm": 66.0}
@@ -167,7 +167,7 @@ def test_bay_category_assignment_is_persistent(tmp_path):
 def test_bay_grid_category_defaults():
     lay = Layout(LayoutConfig(aisles=5, positions=8, racking_aisles=2,
                               shelf_slots_per_bay={"S": 0, "M": 1}))
-    bay = "B3_4L"
+    bay = "A7_5"
     resolved = lay.resolved_sublocations(bay)
     assert len(resolved) == 2
     assert all(value["width_cm"] == 100.0 for value in resolved)
@@ -484,21 +484,21 @@ def test_bay_grid_access_only_from_walkway_nodes():
     lay = Layout(LayoutConfig(aisles=5, positions=8, racking_aisles=2, access_span=1))
     bays = set(lay.bay_access)
     assert bays and all(lay.slot_node[i] in bays or lay.slot_oversize[i] for i in range(lay.n_slots))
-    b = lay.index["B3_4L"]
+    b = lay.index["A7_5"]
     acc = {lay.names[a] for a, _ in lay.bay_access[b]}
-    assert acc == {"A3_3", "A3_4", "A3_5"}                       # in front and one neighbour each side
+    assert acc == {"W4_4", "W4_5", "W4_6"}                       # in front and one neighbour each side
     # a bay is a leaf: paths never run through it, distance = walk to best access node + reach
     p = [lay.names[i] for i in lay.path(lay.IN, b)]
-    assert p[-1] == "B3_4L" and p[-2] in acc and not any(x.startswith("B") for x in p[:-1])
+    assert p[-1] == "A7_5" and p[-2] in acc and not any(x.startswith("A") for x in p[:-1])
     a_best = lay.access_node(lay.IN, b)
     reach = dict(lay.bay_access[b])[a_best]
     assert abs(lay.D[lay.IN, b] - (lay.D[lay.IN, a_best] + reach)) < 1e-9
     # bay to bay of the same aisle leads out through the walkway (no shortcut through the shelf)
-    b2 = lay.index["B3_5R"]
+    b2 = lay.index["A8_6"]
     assert lay.D[b, b2] > lay.cfg.bay_offset * 2 - 1e-9
     # only straight access: neighbours are NOT access points
     lay0 = Layout(LayoutConfig(aisles=5, positions=8, racking_aisles=2, access_span=0))
-    assert [lay0.names[a] for a, _ in lay0.bay_access[lay0.index["B3_4L"]]] == ["A3_4"]
+    assert [lay0.names[a] for a, _ in lay0.bay_access[lay0.index["A7_5"]]] == ["W4_5"]
 
 
 def test_workers_stand_at_access_nodes_when_picking():
@@ -512,4 +512,4 @@ def test_workers_stand_at_access_nodes_when_picking():
     for r in d.itertuples():                                      # logged distance = grid distance incl. reach
         assert abs(float(r.info.rstrip("m")) - lay.D[lay.index[r.node], lay.index[r.node_to]]) < 0.06
     picked = ev[ev.event == "picked"].node.dropna()
-    assert picked.str.startswith(("B", "OV")).all()               # picks happen at bays / oversize places
+    assert picked.str.startswith(("A", "OV")).all()               # picks happen at bays / oversize places

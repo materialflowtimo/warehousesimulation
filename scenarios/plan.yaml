@@ -1,0 +1,12 @@
+# Gebäudeplan: 12 Regalspalten (A1..A12) = 6 Wegachsen (W1..W6) x 22 Zeilen; Koordinaten aus assets/shelf_locations.json.
+# Racking = die ersten 2 Wegachsen (Regalspalten 1-4), letzte Wegachse = Gefahrgut.
+extends: baseline.yaml
+name: plan
+layout:
+  building_plan: true
+  aisles: 12
+  positions: 22
+  racking_aisles: 2
+  hazmat_aisles: 1
+  oversize_nodes: 8
+workload: {skus: 1200}
