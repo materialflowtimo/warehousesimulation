@@ -158,6 +158,8 @@ def warehouse_figure(rp: Replay, times: list[float], height=620,
     images = []
     if getattr(lay.cfg, "building_plan", False) and not detailed_shelf_view:
         plan = Path(__file__).resolve().parents[2] / "assets" / "warehouse_layout.png"
+        if not plan.exists():                            # generic sketch (tools/make_layout_sketch.py) as fallback
+            plan = plan.with_name("warehouse_layout_sketch.png")
         if plan.exists():
             data = base64.b64encode(plan.read_bytes()).decode("ascii")
             images = [dict(source=f"data:image/png;base64,{data}", x=0, y=PLAN_HEIGHT_PX,

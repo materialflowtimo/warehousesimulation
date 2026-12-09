@@ -12,10 +12,7 @@ class _Fit(PutawayStrategy):
     def _cands(self, sim, hu):
         sku, tier = hu["sku"], sim.tier_of(hu)
         enough = sim.inv.free >= hu["volume"] - 1e-9
-        compatible = np.array([
-            sim.inv.slot_accepts(slot, sku)
-            for slot in range(len(enough))
-        ])
+        compatible = sim.inv.compatible_mask(sku)
         idx = np.flatnonzero(enough & compatible & sim.slot_ok(sku, tier))
         if idx.size == 0 and not hu.get("strict") and sim.area[sku] == "shelf":
             idx = np.flatnonzero(enough & compatible & sim.slot_ok(sku, "forward" if tier == "reserve" else "reserve"))

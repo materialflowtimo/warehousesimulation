@@ -42,10 +42,16 @@ Reihenfolge: Datei → Regler → Erweitert-Überschreibungen.
 | Auslagern **Kunde** | Packplätze | `pick` → `pack` → Versand zum Cut-off |
 | Auslagern **Produktion** | Gitterboxen + Stapler | Picks in Gitterbox gesammelt → `deliver` zur Produktion |
 
-**Zwei Raster:** Das *Wegraster* (Gangpunkte `A3_10`, Quergänge, Hallen) ist das, worauf Menschen und Stapler laufen. Das
-*Fach-Raster* (`B3_10L` / `B3_10R` = links/rechts vom Gang) hat einen Knoten je Regalfach, dort liegen die Lagerplätze.
-Ein Fach ist ein Blatt: man erreicht es nur über seine Zugangs-Wegpunkte (`layout.access_span`: 0 = nur direkt davor,
-1 = auch die Nachbarpunkte), plus Greifweg `layout.bay_offset`. Wege, Entfernungen und Gangstau laufen über das Wegraster.
+**Zwei Raster:** Das *Wegraster* (zone `walking`: `W3_10` = Gang 3, Zeile 10; Quergänge `FX3`/`BX3`; Hallen `IN`, `PACK`, `OUT`,
+`RET`, `GB`, `PROD`, `OV1…`) ist das, worauf Menschen und Stapler laufen. Das *Fach-Raster* (zone `storage`: `A5_10` = Regalspalte 5,
+Zeile 10) hat einen Knoten je Regalfach; je Gang gibt es zwei Regalspalten (links/rechts, Gang 3 → `A5`, `A6`). Die Benennung
+entspricht `assets/shelf_locations.json`. Ein Fach ist ein Blatt: man erreicht es nur über seine Zugangs-Wegpunkte
+(`layout.access_span`: 0 = nur direkt davor, 1 = auch die Nachbarpunkte); Arbeiter stehen beim Zugriff am besten Zugangspunkt.
+
+**Gebäudeplan-Modus:** `scenarios/plan.yaml` (`layout.building_plan: true`, 12 Regalspalten × 22 Zeilen, Lücken in Zeile 7/15 der
+inneren Spalten) nimmt Koordinaten und Streckenlängen aus `assets/shelf_locations.json` (inkl. `deleted_nodes`, `custom_nodes`,
+`graph_edges`, `graph_overrides` aus dem Kalibrier-Werkzeug im Dashboard). Hintergrund: `assets/warehouse_layout.png`, sonst die
+generische Skizze `assets/warehouse_layout_sketch.png/.pdf` (`python tools/make_layout_sketch.py`).
 
 Wichtige Parameter: `layout.racking_aisles`, `heavy_kg`, `trolleys`, `gitterboxen`, `forward_cover_days`,
 `workload.racking_share`, `workload.production_share`, Zeiten unter `times.*`.
