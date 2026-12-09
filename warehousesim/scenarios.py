@@ -25,6 +25,15 @@ def load_yaml_dict(path: str | Path) -> dict:
     return merge_dicts(load_yaml_dict(path.parent / parent), d) if parent else d
 
 
+def _baseline_layout() -> LayoutConfig:
+    return LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
+                        shelf_slots_per_node={"S": 0, "M": 1}, hazmat_aisles=0, oversize_nodes=0)
+
+
+def _baseline_workload() -> SyntheticConfig:
+    return SyntheticConfig(oversize_share=0.0, racking_share=0.0)
+
+
 class WorkerGroup(BaseModel):
     model_config = ConfigDict(extra="forbid")   # typos in YAML must fail loudly
     role: str
@@ -82,8 +91,8 @@ class Scenario(BaseModel):
     name: str = "baseline"
     seed: int = 1
     drain_days: int = 2                     # run on after last arrival to finish work
-    layout: LayoutConfig = Field(default_factory=LayoutConfig)
-    workload: SyntheticConfig = Field(default_factory=SyntheticConfig)
+    layout: LayoutConfig = Field(default_factory=_baseline_layout)
+    workload: SyntheticConfig = Field(default_factory=_baseline_workload)
     docks: int = 2
     pack_stations: int = 3
     aisle_capacity: int = 2                 # workers allowed in one aisle at a time (0 = unlimited)

@@ -16,14 +16,40 @@ class Inventory:
         self.sku_slots: dict[str, dict[int, int]] = defaultdict(dict)   # sku -> slot -> qty
         self.reserved: dict[tuple[int, str], int] = defaultdict(int)    # (slot, sku) -> qty
         self.overflow: dict[str, int] = defaultdict(int)
+        self.pending_sku: dict[int, str] = {}
+        self.slot_sku: dict[int, str] = {}
 
-    def claim_space(self, slot: int, volume: float) -> None:
+    def claim_space(self, slot: int, volume: float, sku: str | None = None) -> None:
+        if sku is not None:
+            if not self.slot_accepts(slot, sku):
+                raise ValueError(f"slot {slot} already contains or is reserved for a different SKU")
+            self.pending_sku[slot] = sku
         self.free[slot] -= volume
         assert self.free[slot] >= -1e-6, "slot overfilled"
 
+    def sublocation_name(self, slot: int) -> str | None:
+        if hasattr(self.layout, "slot_sublocation_names"):
+            return self.layout.slot_sublocation_names.get(slot)
+        return None
+
+    def slot_accepts(self, slot: int, sku: str) -> bool:
+        """A slot may contain or be reserved for only one SKU."""
+        reserved_sku = self.pending_sku.get(slot)
+        if reserved_sku is not None:
+            return reserved_sku == sku
+        occupied_sku = self.slot_sku.get(slot)
+        if occupied_sku is not None and occupied_sku != sku:
+            return False
+        return True
+
     def add(self, slot: int, sku: str, qty: int) -> None:
+        if not self.slot_accepts(slot, sku):
+            raise ValueError(f"slot {slot} already contains a different SKU")
         d = self.sku_slots[sku]
         d[slot] = d.get(slot, 0) + qty
+        self.slot_sku[slot] = sku
+        if self.pending_sku.get(slot) == sku:
+            del self.pending_sku[slot]
 
     def remove(self, slot: int, sku: str, qty: int) -> None:
         d = self.sku_slots[sku]
@@ -32,6 +58,7 @@ class Inventory:
         self.reserved[(slot, sku)] -= qty
         if d[slot] == 0:
             del d[slot]
+            self.slot_sku.pop(slot, None)
         self.free[slot] = min(self.layout.slot_vol[slot], self.free[slot] + qty * self.uv[sku])
 
     def allocate(self, sku: str, qty: int, ref_node: int) -> list[tuple[int, int]]:

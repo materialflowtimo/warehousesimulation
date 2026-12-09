@@ -143,10 +143,10 @@ def build_runs(plan: pd.DataFrame, base: Scenario, scenario_dir: Path | None = N
         except Exception as e:                                         # collect all problems, report together
             msg = str(e).splitlines()[0] if not hasattr(e, "errors") else "; ".join(
                 f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
-            errors.append(f"Zeile {line} ({name}): {msg}")
+            errors.append(f"Row {line} ({name}): {msg}")
     dup = [n for n in {r.name for r in runs} if sum(r.name == n for r in runs) > 1]
     if dup:
-        errors.append(f"doppelte Run-Namen: {dup}")
+        errors.append(f"duplicate run names: {dup}")
     return runs, errors
 
 
@@ -168,7 +168,7 @@ def execute(runs: list[Run], progress=None, processes: int = 1) -> pd.DataFrame:
                 if progress:
                     progress((k + 1) / len(jobs), f"{r['run']} (Seed {r['seed']})")
     if progress:
-        progress(1.0, "fertig")
+        progress(1.0, "done")
     return pd.DataFrame(rows)
 
 
@@ -182,34 +182,36 @@ def summarize_runs(df: pd.DataFrame, runs: list[Run]) -> pd.DataFrame:
 def results_xlsx(plan: pd.DataFrame, summary: pd.DataFrame, per_run: pd.DataFrame) -> bytes:
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as w:
-        summary.to_excel(w, sheet_name="Zusammenfassung", index=False)
-        per_run.to_excel(w, sheet_name="Einzelläufe", index=False)
+        summary.to_excel(w, sheet_name="Summary", index=False)
+        per_run.to_excel(w, sheet_name="Runs", index=False)
         plan.to_excel(w, sheet_name="Plan", index=False)
     return bio.getvalue()
 
 
 # ------------------------------------------------------------------ template
 TEMPLATE = pd.DataFrame([
-    dict(run="basis", replications=3),
-    dict(run="zufaellig", replications=3, **{"strategies.putaway": "random"}),
+    dict(run="base", replications=3),
+    dict(run="random", replications=3, **{"strategies.putaway": "random"}),
     dict(run="abc", replications=3, **{"strategies.putaway": "abc"}),
     dict(run="batching", replications=3, **{"strategies.release": "batch(max_orders=4, interval_min=15)"}),
-    dict(run="wenig_personal", replications=3, staffing="2/1/1"),
-    dict(run="spitze", replications=3, **{"disruptions.surge_day": 8, "disruptions.surge_factor": 2.0}),
+    dict(run="low_staff", replications=3, staffing="2/1/1"),
+    dict(run="surge", replications=3, **{"disruptions.surge_day": 8, "disruptions.surge_factor": 2.0}),
 ])
-HELP = pd.DataFrame({"Spalte": ["run", "replications", "seeds", "base", "staffing", "strategies.<art>",
-                                "<pfad.zum.parameter>", "(leer)"],
-                     "Bedeutung": [
-    "Name des Runs", "Anzahl Wiederholungen (Seeds ab Basis-Seed)", "alternativ explizite Seeds, z. B. 1,2,3",
-    "Szenario-Datei aus scenarios/ als Ausgangspunkt, z. B. quick", "Personal je Schicht: Kommissionierer/Fahrer/Packer",
-    "putaway | dispatching | release | routing | replenishment; mit Parametern: batch(max_orders=3, interval_min=20)",
-    "beliebiger Parameter aus scenarios/baseline.yaml, z. B. layout.aisles, workload.orders, times.pick_base, forklifts",
-    "leere Zelle = Wert der Basis bleibt"]})
+HELP = pd.DataFrame({"Column": ["run", "replications", "seeds", "base", "staffing", "strategies.<kind>",
+                                "<path.to.parameter>", "(empty)"],
+                     "Meaning": [
+    "Name of the run", "Number of replications (seeds counting up from the base seed)",
+    "alternatively explicit seeds, e.g. 1,2,3",
+    "Scenario file from scenarios/ as starting point, e.g. quick",
+    "Staff per shift: pickers/drivers/packers[/receivers], e.g. 3/2/2 or 3/2/2/1",
+    "putaway | dispatching | release | routing | replenishment; with parameters: batch(max_orders=3, interval_min=20)",
+    "any parameter from scenarios/baseline.yaml, e.g. layout.aisles, workload.orders, times.pick_base, forklifts",
+    "empty cell = the base value is kept"]})
 
 
 def template_files() -> tuple[str, bytes]:
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as w:
         TEMPLATE.to_excel(w, sheet_name="Plan", index=False)
-        HELP.to_excel(w, sheet_name="Hilfe", index=False)
+        HELP.to_excel(w, sheet_name="Help", index=False)
     return TEMPLATE.to_csv(index=False), bio.getvalue()

@@ -204,7 +204,9 @@ class Warehouse:
         w.aisle = -1
 
     def _goto(self, w: Worker, dst: int, speed: float):
-        """Move to dst; entering a storage aisle needs one of its limited 'places' (congestion)."""
+        """Move through walk nodes; in plan mode, shelf nodes are graph leaves off the aisle path."""
+        if not self.layout.cfg.building_plan:
+            dst = self.layout.walk_node_for(dst)
         a = int(self.layout.aisle_of[dst])
         if a != w.aisle:
             self._leave(w)
@@ -256,14 +258,15 @@ class Warehouse:
                 rem -= q
             for q, tier in parts:
                 vol = q * uv
-                idx = np.flatnonzero((self.inv.free >= vol) & self.slot_ok(sku, tier))
+                compatible = np.array([self.inv.slot_accepts(slot, sku) for slot in range(len(self.inv.free))])
+                idx = np.flatnonzero((self.inv.free >= vol) & compatible & self.slot_ok(sku, tier))
                 if idx.size == 0 and self.area[sku] == "shelf":
-                    idx = np.flatnonzero((self.inv.free >= vol) & self.slot_ok(sku, "forward" if tier == "reserve" else "reserve"))
+                    idx = np.flatnonzero((self.inv.free >= vol) & compatible & self.slot_ok(sku, "forward" if tier == "reserve" else "reserve"))
                 if idx.size == 0:
                     self.inv.overflow[sku] += q
                     continue
                 slot = int(rng.choice(idx))
-                self.inv.claim_space(slot, vol)
+                self.inv.claim_space(slot, vol, sku)
                 self.inv.add(slot, sku, q)
                 self.log.emit(0.0, "stock_init", "slot", slot, node=lay.names[lay.slot_node[slot]],
                               sku=sku, qty=q, slot=slot, volume=vol)
@@ -608,7 +611,7 @@ class Warehouse:
             self.emit("putaway_blocked", "slot", None, worker=w.id, sku=hu["sku"], qty=hu["qty"],
                       volume=hu["volume"])
             return
-        self.inv.claim_space(slot, hu["volume"])
+        self.inv.claim_space(slot, hu["volume"], hu["sku"])
         node = int(lay.slot_node[slot])
         yield from self._goto(w, node, speed)
         yield self.env.timeout(self._dur(tm.shelf_store if t.kind == "putaway_shelf" else tm.putaway_store))
@@ -715,14 +718,15 @@ class Warehouse:
             self.inv.remove(src, sku, qty)
             self.emit("replen_out", "slot", src, worker=w.id, node=lay.names[int(lay.slot_node[src])], sku=sku,
                       qty=qty, slot=src, volume=vol)
-            hu = dict(sku=sku, qty=qty, volume=vol, src=int(lay.slot_node[src]), tier="forward", strict=True)
+            hu = dict(sku=sku, qty=qty, volume=vol, src=int(lay.slot_node[src]), tier="forward",
+                      strict=True, replenishment=True)
             slot = self.putaway.choose(self, hu)
             if slot is None:                      # nowhere to go: put it back
-                self.inv.claim_space(src, vol)
+                self.inv.claim_space(src, vol, sku)
                 self.inv.add(src, sku, qty)
                 self.emit("replenish_blocked", "slot", src, worker=w.id, sku=sku, qty=qty)
                 return
-            self.inv.claim_space(slot, vol)
+            self.inv.claim_space(slot, vol, sku)
             node = int(lay.slot_node[slot])
             yield from self._goto(w, node, speed)
             yield self.env.timeout(self._dur(self.times.putaway_store))

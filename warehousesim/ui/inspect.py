@@ -26,15 +26,15 @@ def order_steps(ev: pd.DataFrame, order_id: str) -> pd.DataFrame:
     """Waiting/working time per stage of one order (hours)."""
     e = ev[ev.order_id == order_id]
     t = {k: float(e[e.event == k].ts.min()) for k in ["order_arrived", "order_released", "picked_order", "packed", "shipped"]}
-    st = [("Warten auf Freigabe", "order_arrived", "order_released"),
-          ("Kommissionieren (inkl. Warten)", "order_released", "picked_order"),
-          ("Packen (inkl. Warten)", "picked_order", "packed"),
-          ("Warten auf Versand (Cut-off)", "packed", "shipped")]
+    st = [("Waiting for release", "order_arrived", "order_released"),
+          ("Picking (including waiting)", "order_released", "picked_order"),
+          ("Packing (including waiting)", "picked_order", "packed"),
+          ("Waiting for shipment (cut-off)", "packed", "shipped")]
     if np.isnan(t["packed"]):                       # production order: picked into Gitterboxen and driven to production
-        st = [("Warten auf Freigabe (inkl. Gitterbox)", "order_arrived", "order_released"),
-              ("Kommissionieren (inkl. Warten)", "order_released", "picked_order"),
-              ("Zur Produktion fahren (inkl. Warten)", "picked_order", "shipped")]
-    return pd.DataFrame([dict(Stufe=n, Stunden=(t[b] - t[a]) / 3600) for n, a, b in st if not np.isnan(t[a] + t[b])])
+        st = [("Waiting for release (including Gitterbox)", "order_arrived", "order_released"),
+              ("Picking (including waiting)", "order_released", "picked_order"),
+              ("Delivery to production (including waiting)", "picked_order", "shipped")]
+    return pd.DataFrame([dict(Stage=n, Hours=(t[b] - t[a]) / 3600) for n, a, b in st if not np.isnan(t[a] + t[b])])
 
 
 def worker_gantt(ev: pd.DataFrame, worker: str, day: int):
@@ -67,11 +67,12 @@ def pick_heatmap(ev: pd.DataFrame, lay: Layout):
         if m["aisle"] >= 0:
             z[m["pos"], m["aisle"]] = n
     fig = px.imshow(z, aspect="auto", color_continuous_scale="YlOrRd", labels=dict(x="Gang", y="Position", color="Picks"))
-    fig.update_layout(height=420, margin=dict(l=0, r=0, t=10, b=0))
+    fig.update_layout(height=420, margin=dict(l=0, r=0, t=10, b=0),
+                      xaxis=dict(tickmode="array", tickvals=list(range(A)), ticktext=list(range(1, A + 1))))
     return fig
 
 
 def aisle_wait_by_aisle(ev: pd.DataFrame, lay: Layout) -> pd.DataFrame:
     w = ev[ev.event == "aisle_wait"]
-    a = w.node.map(lambda n: lay.meta[n]["aisle"])
-    return w.groupby(a).duration.sum().div(3600).reindex(range(lay.cfg.aisles), fill_value=0).rename("Wartestunden").to_frame()
+    a = w.node.map(lambda n: lay.meta[n]["aisle"] + 1)
+    return w.groupby(a).duration.sum().div(3600).reindex(range(1, lay.cfg.aisles + 1), fill_value=0).rename("Wartestunden").to_frame()
