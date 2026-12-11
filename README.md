@@ -11,6 +11,21 @@ python -m warehousesim real examples/fake_real --calibrate               # Reald
 pytest
 ```
 
+## Auf einem anderen PC einrichten
+
+```powershell
+git clone -b pallet-rack-trucks-order-panel https://github.com/materialflowtimo/warehousesimulation.git
+cd warehousesimulation
+py -3.13 -m venv .venv313
+.\.venv313\Scripts\activate
+pip install -e ".[dev]"
+streamlit run warehousesim/ui/dashboard.py
+```
+
+Nicht im Repository: die Python-Umgebung und `runs/` (gespeicherte Läufe, in `.gitignore`) – `runs/` bei Bedarf separat
+kopieren. Python ab 3.11 genügt für die Simulation. Die Anbindung der externen Bibliothek `ware_ops_algos`
+(`docs/external_algorithms.md`) ist optional und wird nur dafür gebraucht.
+
 ## Parameter ändern
 
 Es gibt zwei Ebenen:
