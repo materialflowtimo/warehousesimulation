@@ -18,6 +18,16 @@ Columns: `ts, event, entity_type, entity_id, worker, node, node_to, order_id, sk
 | `gb_wait` | Production order waits for a free Gitterbox (wire-mesh box) | order_id, qty=boxes required |
 | `shipped` | Customer order shipped **or** production order handed over to production | info=on_time/late |
 | `stored`, `putaway_blocked` | Putaway / no storage slot available | slot, sku, qty, volume |
+| `rack_pick` | Pallet rack: carton taken from a rack pallet (duration = extra time, info `level n`; followed by `picked`) | order_id, sku, qty, slot, node |
+| `rack_full` | Pallet rack: no free pallet place, the pallet is depalletized to the Shelf instead | sku, qty, volume |
 | `return_arrived/restocked/disposed` | Returns flow | sku, qty |
 
 Real data is translated into this schema (and into the `Workload` format from `warehousesim/data/synthetic.py`).
+
+| event | entity | Bedeutung |
+|---|---|---|
+| `truck_arrived` / `truck_docked` / `truck_departed` | truck | LKW kommt an / steht am Tor (`duration` = Wartezeit) / ist entladen und fährt weg (`duration` = Standzeit); `qty` = Paletten |
+| `pallet_unloaded` | delivery | Palette steht im Inbound-Bereich (`info` = LKW) |
+| `inbound_full` | truck | LKW wartet, weil der Inbound-Bereich voll ist (`duration`) |
+
+Siehe `docs/inbound-trucks.md`.

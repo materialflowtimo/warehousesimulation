@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import itertools
+import json
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -14,18 +16,75 @@ from warehousesim.model.layout import (DEFAULT_PLAN_METRES_PER_PIXEL, PLAN_HEIGH
                                        PLAN_REFERENCE_METRES, PLAN_REFERENCE_PIXELS,
                                        Layout, interpolate_nodes, plan_edge_distance_m)
 from warehousesim.config import SCENARIO_DIR, apply_overrides, crew_from, dump_yaml, list_scenarios, save_scenario
-from warehousesim.scenarios import Scenario
+from warehousesim.scenarios import HandlingStep, Scenario, Truck, TruckLine
 from warehousesim.strategies import REGISTRY
-from warehousesim.ui.figures import warehouse_figure
-from warehousesim.ui.replay import Replay
+from warehousesim.ui.sections import SECTIONS, ref
 
 st.set_page_config(page_title="Warehouse Simulation", layout="wide")
 st.title("Warehouse Simulation")
-run_info = st.empty()          # one-line summary of the scenario that is currently simulated (filled below)
+
+
+_PLAN_DIR = Path(__file__).resolve().parents[2] / "assets"
+
+
+def _plan_stamp() -> int:
+    """Modification time of the saved position file. Part of the cache keys below, so that every change made in the
+    calibration tool invalidates the cached layout and simulation results."""
+    total = 0
+    for name in ("shelf_locations.json", "article_table.csv", "initial_stock.csv"):        # calibration + hand-edited article settings
+        f = _PLAN_DIR / name
+        total += f.stat().st_mtime_ns if f.exists() else 0
+    return total
+
+
+def _save_positions(mapping: dict) -> None:
+    """Write calibration edits to the draft AND to the file the simulation reads (shelf_locations.json)."""
+    serialized = json.dumps(mapping, indent=2)
+    (_PLAN_DIR / "shelf_locations.draft.json").write_text(serialized, encoding="utf-8")
+    (_PLAN_DIR / "shelf_locations.json").write_text(serialized, encoding="utf-8")
+
+
+def _user_queue_running() -> bool:
+    """A queue the user started is running (the automatic baseline preview does not count)."""
+    q = st.session_state.get("live_queue")
+    return bool(q is not None and not q.finished and not st.session_state.get("queue_is_baseline"))
+
+
+SCOPE_LABEL = {"line": "every line", "first": "first line only", "last": "last line only"}
+UNLOAD_SCOPE = {"line": "every pallet", "first": "once per truck, at the start", "last": "once per truck, at the end"}
+
+
+def _phase_table(key, steps, per_a, per_b, *, scope=None, scope_help="", walk_places=None):
+    """Editable list of phases (one place for all phase tables: picking, packing, unloading, depalletizing).
+    per_a / per_b: column titles of the two time columns (seconds per ... / seconds per ...);
+    scope: {HandlingStep.scope: label} adds the 'done' column; walk_places: node names adds 'walk to first'.
+    Returns (list of HandlingStep, edited table)."""
+    cols = ["name", "seconds", "per_unit"] + (["scope"] if scope else []) + (["walk_to"] if walk_places else [])
+    df = pd.DataFrame([x.model_dump() for x in steps], columns=cols).astype(
+        {"name": str, "seconds": float, "per_unit": float, **({"walk_to": str} if walk_places else {})})
+    if scope:
+        df["scope"] = df["scope"].map(scope)
+    df = df.rename(columns={"name": "phase", "seconds": per_a, "per_unit": per_b, "scope": "done", "walk_to": "walk to first"})
+    cfg = {"phase": st.column_config.TextColumn("phase", required=True),
+           per_a: st.column_config.NumberColumn(min_value=0.0, step=1.0, format="%.1f"),
+           per_b: st.column_config.NumberColumn(min_value=0.0, step=0.5, format="%.1f")}
+    if scope:
+        cfg["done"] = st.column_config.SelectboxColumn("done", options=list(scope.values()), help=scope_help or None)
+    if walk_places:
+        cfg["walk to first"] = st.column_config.SelectboxColumn(
+            "walk to first", options=walk_places, help="Node the worker walks to before this phase (empty = stays).")
+    ed = st.data_editor(df, num_rows="dynamic", hide_index=True, width="stretch", key=key, column_config=cfg)
+    fill = {per_a: 0.0, per_b: 0.0, **({"done": scope["line"]} if scope else {}), **({"walk to first": ""} if walk_places else {})}
+    ed = ed.dropna(subset=["phase"]).fillna(fill)
+    back = {v: k_ for k_, v in scope.items()} if scope else {}
+    out = [HandlingStep(name=str(r["phase"]), seconds=float(r[per_a]), per_unit=float(r[per_b]),
+                        **({"scope": back[r["done"]]} if scope else {}),
+                        **({"walk_to": str(r["walk to first"] or "")} if walk_places else {})) for _, r in ed.iterrows()]
+    return out, ed
 
 
 @st.cache_resource
-def _layout(cfg_json: str) -> Layout:
+def _layout(cfg_json: str, plan_stamp: int = 0) -> Layout:
     return Layout(Scenario.model_validate_json(cfg_json).layout)
 
 
@@ -36,93 +95,438 @@ def _workload(cfg_json: str):
 
 
 @st.cache_data(show_spinner="Running simulation …")
-def _run(cfg_json: str):
+def _run(cfg_json: str, plan_stamp: int = 0):
     sc = Scenario.model_validate_json(cfg_json)
     wl = _workload(Scenario(workload=sc.workload, seed=sc.seed).model_dump_json())
-    ev, wh = run(sc, wl, _layout(cfg_json))
+    ev, wh = run(sc, wl, _layout(cfg_json, plan_stamp))
     return ev, wh.t_end
+
+
+@st.cache_data(show_spinner="Loading the saved run …", max_entries=2)
+def _load_saved(run_id: str):
+    from warehousesim import runs as run_store
+    r = run_store.load_run(run_id)
+    return r.meta, r.scenario.model_dump_json(), r.events, kpis(r.events, r.meta["t_end"])
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def _idle_page(cfg_json: str, plan_stamp: int = 0) -> str:
+    """The 2D view without a run: only the layout."""
+    from warehousesim.ui import player
+    sc_ = Scenario.model_validate_json(cfg_json)
+    return player.page({"static": player.PlayerBuilder(_layout(cfg_json, plan_stamp)).static(sc_.workload.days * DAY),
+                        "chunk": None})
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def _run_kpis(cfg_json: str, plan_stamp: int = 0) -> dict:
+    """KPIs only (no event log kept): comparison runs would otherwise keep ~70 MB of events per run in memory."""
+    sc = Scenario.model_validate_json(cfg_json)
+    sc.log_steps = False
+    wl = _workload(Scenario(workload=sc.workload, seed=sc.seed).model_dump_json())
+    ev, wh = run(sc, wl, _layout(cfg_json, plan_stamp))
+    return kpis(ev, wh.t_end)
 
 
 def _name_of(spec) -> str:
     return spec if isinstance(spec, str) else spec["name"]
 
 
-tab_par, tab_kpi, tab_anim, tab_insp, tab_cmp, tab_exp, tab_lay, tab_real = st.tabs(
-    ["Parameters", "KPIs", "2D view", "Inspection", "Strategy comparison", "Experiments", "Layout", "Real data"])
+tab_run, tab_master, tab_sim = st.tabs(["Simulation run", "Master data", "Simulation"])
+m_art, m_lay, m_real = tab_master.tabs(["Articles", "Layout and positions", "WMS import"])
+tab_kpi, tab_anim = tab_sim.tabs(["KPIs", "2D view"])
+kpi_head = tab_kpi.container()          # choice of the saved runs to analyse (filled below)
+k_over, k_ord, k_wrk, k_bot, k_cmp = tab_kpi.tabs(["Overview", "Order", "Worker day", "Bottlenecks", "Compare runs"])
 
-with tab_par:
+with tab_run:
     files = list_scenarios()
-    top = st.columns([1, 2])
-    name = top[0].selectbox("Scenario file (defaults)", files,
-                            index=files.index("baseline") if "baseline" in files else 0)
-    top[1].caption("The controls start with the values from the file; every change re-runs the simulation and "
-                   "updates all other tabs. Any other parameter can be set under 'Advanced (YAML)' below. "
-                   "Order: file → controls → advanced overrides.")
+    name = "plan_pallets"          # the real building + pallet rack + trucks (scenarios/plan.yaml = the same without rack)
+    st.caption("Simulated warehouse: the real building with pallet rack, forklift and truck goods receipt. All values below "
+               "start from scenarios/plan_pallets.yaml (scenarios/plan.yaml = the same warehouse without rack and trucks); the result is what you add to the queue in 'Simulation' → '2D view'. "
+               f"'{ref('advanced')}' shows the complete configuration and can save it as a new settings file.")
     base = Scenario.from_yaml(SCENARIO_DIR / f"{name}.yaml")
     sc = base.model_copy(deep=True)
+    if (_PLAN_DIR / "article_table.csv").exists():                      # hand-edited article settings (editor below)
+        sc.article_table = str(_PLAN_DIR / "article_table.csv")
     k = lambda x: f"{x}@{name}"  # noqa: E731  widget keys per file -> switching file resets the controls
+    summary_slot = st.container()                                       # "what is switched on" - filled below once everything is set
 
-    col_wl, col_staff, col_strat = st.columns(3, gap="large")
-    with col_wl:
-        st.subheader("Workload")
+    with st.expander(SECTIONS["workload"], expanded=True):
         sc.workload.days = st.slider("Days", 1, max(60, base.workload.days), base.workload.days, key=k("days"))
         sc.workload.orders = st.slider("Orders (total)", 100, max(20_000, base.workload.orders), base.workload.orders,
                                        step=100, key=k("orders"))
         sc.workload.skus = st.slider("Articles (SKUs)", 100, max(6000, base.workload.skus), base.workload.skus,
                                      step=100, key=k("skus"))
+        c1, c2, c3 = st.columns(3)
+        sc.workload.urgent_share = c1.slider("Urgent orders (deadline today)", 0.0, 1.0, float(base.workload.urgent_share), 0.05,
+                                             key=k("urgent"), help="Due today at the cut-off, at the latest 2 h after arrival.")
+        sc.workload.relaxed_share = c2.slider("Relaxed orders (later deadline)", 0.0, max(0.0, 1.0 - sc.workload.urgent_share),
+                                              min(float(base.workload.relaxed_share), 1.0 - sc.workload.urgent_share), 0.05,
+                                              key=k("relaxed"), help="The rest of the customer orders keeps the normal deadline "
+                                              "(next cut-off). Production orders have their own lead time.")
+        sc.workload.relaxed_days = c3.number_input("Relaxed: days later", 1, 10, int(base.workload.relaxed_days), key=k("relaxed_days"),
+                                                   help="2 = the day after tomorrow")
+        sc.workload.unpack_share = st.slider("Articles taken out of the carton (label on)", 0.0, 1.0,
+                                             float(base.workload.unpack_share), 0.05, key=k("unpack"))
+        sc.workload.repack_share = st.slider("Articles repacked and relabelled (e.g. screws)", 0.0,
+                                             max(0.0, 1.0 - sc.workload.unpack_share),
+                                             min(float(base.workload.repack_share), 1.0 - sc.workload.unpack_share),
+                                             0.05, key=k("repack"))
+        sc.workload.fixed_share = st.slider("Articles with a fixed storage place (rest: chaotic)", 0.0, 1.0,
+                                            float(base.workload.fixed_share), 0.05, key=k("fixed"),
+                                            help="Fixed articles always go to their ONE place (set per article via "
+                                                 "fixed_location in the article table, otherwise a place near packing, "
+                                                 "fast movers first). The 'Putaway' strategy rules all other articles.")
+        sc.fixed_full = st.selectbox("Fixed place is full", ["chaotic", "block"],
+                                     index=["chaotic", "block"].index(base.fixed_full), key=k("fixedfull"),
+                                     help="chaotic = use another free place; block = putaway is blocked")
         sc.seed = int(st.number_input("Seed", 1, 99999, base.seed, key=k("seed")))
 
-    with col_staff:
-        st.subheader("Staff per shift (early/late)")
+    with st.expander(SECTIONS["staff"], expanded=True):
+        st.markdown("**Staff per shift**")
+        st.caption("Every number counts per shift. There is an early crew (6–14 h) and a late crew (14–22 h) of the same size, "
+                   "so 2 per shift are 4 people in total (the 'Follow' list in the 2D view shows all of them with their shift).")
         p0, d0, k0, r0 = crew_from(base)
-        pickers = st.slider("Pickers", 1, max(10, p0), max(1, p0), key=k("pickers"))
-        drivers = st.slider("Forklift drivers", 1, max(5, d0), max(1, d0), key=k("drivers"))
-        packers = st.slider("Packers", 1, max(8, k0), max(1, k0), key=k("packers"))
-        receivers = st.slider("Receiving (depalletizing/Shelf)", 1, max(6, r0), max(1, r0), key=k("receivers"))
-        if (pickers, drivers, packers, receivers) != (max(1, p0), max(1, d0), max(1, k0), max(1, r0)):  # only if changed
-            sc = sc.with_staffing(pickers, drivers, packers, receivers)
-        st.subheader("Resources")
-        sc.forklifts = st.slider("Forklifts (vehicles)", 1, max(6, base.forklifts), base.forklifts, key=k("forklifts"))
-        sc.aisle_capacity = st.slider("People per aisle (0 = unlimited)", 0, max(4, base.aisle_capacity),
-                                      base.aisle_capacity, key=k("aislecap"))
-        sc.pack_stations = st.slider("Pack stations", 1, max(8, base.pack_stations), base.pack_stations,
-                                     key=k("stations"))
+        num = lambda label, val, key, lo=1, hi=200: int(st.number_input(label, lo, hi, int(val), 1, key=k(key)))   # noqa: E731
+        if base.walker_only:
+            st.caption("Walkers only: inbound walkers carry goods from IN to a shelf and store them (receivers), outbound "
+                       "walkers walk around, pick and pack (pickers). No forklifts.")
+            pickers = num("Outbound walkers = pickers (per shift)", max(1, p0), "pickers")
+            receivers = num("Inbound walkers = store to shelf (per shift)", max(1, r0), "receivers")
+            if (pickers, receivers) != (max(1, p0), max(1, r0)):                       # only if changed
+                sc = sc.with_walker_staffing(pickers, receivers)
+            st.markdown("**Resources**")
+            sc.trolleys = pickers                                                      # every picker gets a trolley
+            st.caption(f"Trolleys: {sc.trolleys} (one per picker of a shift, set automatically). A pick tour goes with a "
+                       "trolley if it contains a heavy article (and for production orders), otherwise with a bin. The "
+                       "capacity of the carrier limits how many orders are batched.")
+            sc.aisle_capacity = num("People per aisle (0 = unlimited)", base.aisle_capacity, "aislecap", 0, 20)
+            sc.pack_stations = num("Pack stations", base.pack_stations, "stations", 1, 50)
+            sc.heavy_kg = float(st.number_input("Heavy article from … kg per unit", 0.5, 100.0, float(base.heavy_kg), key=k("heavykg")))
+            c1, c2 = st.columns(2)
+            sc.bin_volume_l = float(c1.number_input("Bin litres", 1.0, 2000.0, float(base.bin_volume_l), key=k("binl")))
+            sc.bin_kg = float(c2.number_input("Bin kg", 1.0, 1000.0, float(base.bin_kg), key=k("binkg")))
+            sc.trolley_volume_l = float(c1.number_input("Trolley litres", 1.0, 5000.0, float(base.trolley_volume_l), key=k("trl")))
+            sc.trolley_kg = float(c2.number_input("Trolley kg", 1.0, 2000.0, float(base.trolley_kg), key=k("trkg")))
+        else:
+            pickers = num("Pickers", max(1, p0), "pickers")
+            drivers = num("Forklift drivers", max(1, d0), "drivers")
+            packers = num("Packers", max(1, k0), "packers")
+            receivers = num("Receiving (depalletizing / shelf)", max(1, r0), "receivers")
+            if (pickers, drivers, packers, receivers) != (max(1, p0), max(1, d0), max(1, k0), max(1, r0)):  # only if changed
+                sc = sc.with_staffing(pickers, drivers, packers, receivers)
+            st.markdown("**Resources**")
+            sc.forklifts = num("Forklifts (vehicles)", base.forklifts, "forklifts")
+            sc.aisle_capacity = num("People per aisle (0 = unlimited)", base.aisle_capacity, "aislecap", 0, 20)
+            sc.pack_stations = num("Pack stations", base.pack_stations, "stations", 1, 50)
 
-    with col_strat:
-        st.subheader("Strategies")
-        for cat, label in [("putaway", "Putaway"), ("dispatching", "Dispatching"), ("release", "Order release"),
-                           ("routing", "Pick routing"), ("replenishment", "Replenishment")]:
+    with st.expander(SECTIONS["strategies"], expanded=True):
+        st.caption("Choose one option per line for one run, or several to compare them: every selected option is combined "
+                   "with every other one (one run per combination). 'Add to the queue' at the bottom of this tab collects them.")
+        from warehousesim.integrations.ware_ops import library_available
+        from warehousesim.strategies.release import PickList
+        from warehousesim.strategies.ware_ops import ALGORITHMS as WARE_OPS_ROUTING
+        from warehousesim.strategies.ware_ops_dispatching import RULES as WARE_OPS_RULES
+        lib = library_available()                                 # ware_ops_algos (Python 3.13 env)
+        wkey = {"routing": "algorithm", "dispatching": "rule"}
+        flow_slot = st.container()                                # the flowchart is filled in below once all settings are known
+
+        def _spec(cat, label):
+            return {"name": "ware_ops", wkey[cat]: label.split(":", 1)[1]} if label.startswith("ware_ops:") else label
+
+        def _choose(cat, label):
+            """Multiselect of one strategy category -> list of (label, spec)."""
             cur = getattr(base.strategies, cat)
-            opts = [n for n in REGISTRY[cat] if n != "replay" or _name_of(cur) == "replay"]
-            pick = st.selectbox(label, opts, index=opts.index(_name_of(cur)) if _name_of(cur) in opts else 0,
-                                key=k(cat))
-            if pick != _name_of(cur):                    # keep file parameters (e.g. batch size) unless changed
-                setattr(sc.strategies, cat, pick)
-        if _name_of(sc.strategies.release) == "wave":
-            iv = sc.strategies.release.get("interval_min", 60) if isinstance(sc.strategies.release, dict) else 60
-            sc.strategies.release = {"name": "wave",
-                                     "interval_min": st.slider("Wave interval (min)", 10, 240, int(iv), key=k("wave"))}
+            cur_label = _name_of(cur)
+            opts = [n for n in REGISTRY[cat] if n not in ("replay", "external", "ware_ops") or _name_of(cur) == n]
+            if cat in wkey and lib:
+                opts += [f"ware_ops:{a_}" for a_ in (WARE_OPS_ROUTING if cat == "routing" else WARE_OPS_RULES)]
+                if isinstance(cur, dict) and _name_of(cur) == "ware_ops":
+                    cur_label = f"ware_ops:{cur.get(wkey[cat], 's_shape' if cat == 'routing' else 'fifo')}"
+            opts = [o for o in dict.fromkeys(opts) if o != "ware_ops" or cur_label == "ware_ops"]
+            got = st.multiselect(label, opts, [cur_label] if cur_label in opts else opts[:1], key=k(cat + "_m"))
+            if not got:
+                st.warning(f"{label}: nothing selected – using {opts[0]}.")
+                got = opts[:1]
+            return [(g, cur if g == cur_label else _spec(cat, g)) for g in got]       # keep file parameters for the file's choice
 
-    col_lay, col_dis = st.columns(2, gap="large")
-    with col_lay.expander("Layout"):
+        st.markdown("#### ① Goods receipt and storage")
+        ch = {}
+        for cat, label, hint in [
+                ("storage", f"Inbound: Shelf or pallet rack (only with pallet rows, see {ref('layout')})",
+                 "Decides per delivered pallet: depalletize to the Shelf, or keep it on the pallet in the rack."),
+                ("putaway", "Putaway (chaotic articles)", "Which shelf place a depalletized article is stored at."),
+                ("replenishment", "Replenishment (rack → shelf, or reserve → forward)",
+                 "When and how much is moved from the rack to the Shelf (inbound people, forklift).")]:
+            st.caption(hint)
+            ch[cat] = _choose(cat, label)
+        st.markdown("#### ② Orders: batching and scheduling")
+        # ---- order release
+        cur_rel0 = base.strategies.release
+        rel_opts = [n for n in REGISTRY["release"] if n not in ("replay", "external", "ware_ops") or _name_of(cur_rel0) == n]
+        rel_name = st.selectbox("Order release", rel_opts, index=rel_opts.index(_name_of(cur_rel0)) if _name_of(cur_rel0) in rel_opts else 0,
+                                key=k("release"))
+        rel_options = [(None, cur_rel0 if rel_name == _name_of(cur_rel0) else rel_name)]
+        if rel_name == "pick_list" and str(cur_rel0.get("batch_method", "") if isinstance(cur_rel0, dict) else "").startswith("external:"):
+            st.info(f"Pick list uses the external batching function {cur_rel0['batch_method'][9:]} (set in the scenario file / Advanced YAML).")
+        elif rel_name == "pick_list":
+            cur_rel = cur_rel0 if isinstance(cur_rel0, dict) and _name_of(cur_rel0) == "pick_list" else {}
+            st.caption("Pick list: sort, batch and schedule the waiting orders. Batch size 1 + list order 'fcfs' = first come, "
+                       "first served. Which task a walker takes next: see 'Dispatching'.")
+            size_opts = sorted({1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, int(cur_rel.get("batch_size", 1))})
+            sizes = st.multiselect("Batch sizes (orders per pick tour)", size_opts, [int(cur_rel.get("batch_size", 1))], key=k("pl_sizes")) or [1]
+            cur_params = dict(cur_rel.get("batch_params") or {})
+            cur_method = cur_rel.get("batch_method", "fcfs")
+            if cur_method == "ware_ops":
+                cur_method = f"ware_ops:{cur_params.get('algorithm', 'seed')}"
+            methods = list(PickList.METHODS) + ([f"ware_ops:{a_}" for a_ in ("fifo", "due_date", "random", "seed", "clark_wright")] if lib else [])
+            if cur_method not in methods:
+                methods.append(cur_method)
+            msel = st.multiselect("Batching methods", methods, [cur_method], key=k("pl_methods")) or [cur_method]
+            mparams = {m_: {} for m_ in msel}
+            if "shared_location" in msel:
+                lv = list(PickList.LEVELS)
+                mparams["shared_location"]["level"] = st.selectbox(
+                    "shared_location: orders have in common …", lv, key=k("pl_level"), index=lv.index(cur_params.get("level", "node")),
+                    format_func=lambda x: {"sku": "the same article", "slot": "the same shelf place (compartment)",
+                                           "node": "the same shelf / location", "aisle": "the same aisle"}[x])
+            if "ware_ops:seed" in msel:
+                seeds = ["most_positions", "fewest_positions", "closest_to_depot", "random"]
+                sims = ["shared_articles", "min_distance"]
+                mparams["ware_ops:seed"] = {"algorithm": "seed",
+                    "seed": st.selectbox("ware_ops seed: seed order", seeds, key=k("pl_seed"), index=seeds.index(cur_params.get("seed", seeds[0]))),
+                    "similarity": st.selectbox("ware_ops seed: similarity to the seed", sims, key=k("pl_sim"),
+                                               index=sims.index(cur_params.get("similarity", sims[0])))}
+            if "ware_ops:clark_wright" in msel:
+                rts = list(WARE_OPS_ROUTING)
+                mparams["ware_ops:clark_wright"] = {"algorithm": "clark_wright",
+                    "routing": st.selectbox("ware_ops clark_wright: routing used to rate merges", rts, key=k("pl_rt"),
+                                            index=rts.index(cur_params.get("routing", "s_shape")))}
+            for m_ in msel:
+                if m_.startswith("ware_ops:") and not mparams[m_]:
+                    mparams[m_] = {"algorithm": m_.split(":", 1)[1]}
+            order_by = st.selectbox("List order", PickList.SORTS, index=PickList.SORTS.index(cur_rel.get("sort", "fcfs")), key=k("pl_sort"))
+            max_wait = float(st.number_input("Release an incomplete batch after … min (0 = never)", 0.0, 480.0,
+                                             float(cur_rel.get("max_wait_min", 30.0)), 5.0, key=k("pl_wait")))
+            times_txt = st.text_input("Release times of day in hours, e.g. 8, 11, 14 (empty = continuous)",
+                                      ", ".join(f"{h:g}" for h in cur_rel.get("release_times", [])), key=k("pl_times"))
+            try:
+                rel_times = [float(x) for x in times_txt.replace(";", ",").split(",") if x.strip()]
+                if any(not 0 <= h < 24 for h in rel_times):
+                    raise ValueError
+            except ValueError:
+                st.error("Release times must be numbers between 0 and 24 – ignored.")
+                rel_times = list(cur_rel.get("release_times", []))
+            cart = float(st.number_input("Max volume per batch in litres (0 = no limit)", 0.0, 20000.0,
+                                         float(cur_rel.get("cart_volume", 0.0)), 50.0, key=k("pl_cart")))
+            rel_options = []
+            for m_ in msel:
+                for z_ in sizes:
+                    prm = mparams[m_]
+                    rel_options.append((f"{m_} size {z_}", {
+                        "name": "pick_list", "batch_size": z_, "batch_method": "ware_ops" if m_.startswith("ware_ops:") else m_,
+                        "sort": order_by, "max_wait_min": max_wait, "release_times": rel_times, "cart_volume": cart,
+                        **({"batch_params": prm} if prm else {})}))
+        elif rel_name == "wave":
+            iv = cur_rel0.get("interval_min", 60) if isinstance(cur_rel0, dict) else 60
+            rel_options = [(None, {"name": "wave", "interval_min": st.slider("Wave interval (min)", 10, 240, int(iv), key=k("wave"))})]
+        st.markdown("#### ③ Execution: tasks and picking")
+        for cat, label, hint in [
+                ("dispatching", "Dispatching", "Which open task a free worker takes next (applies to unloading, putaway, replenishment, picking)."),
+                ("routing", "Pick routing", "In which order a pick tour visits its stops.")]:
+            st.caption(hint)
+            ch[cat] = _choose(cat, label)
+        # the first choice of every line is what the settings (and the YAML view) show; the others are variants
+        sc.strategies.putaway, sc.strategies.dispatching = ch["putaway"][0][1], ch["dispatching"][0][1]
+        sc.strategies.routing, sc.strategies.replenishment = ch["routing"][0][1], ch["replenishment"][0][1]
+        sc.strategies.release = rel_options[0][1]
+        sc.strategies.storage = ch["storage"][0][1]
+        variants = list(itertools.product(ch["putaway"], ch["dispatching"], ch["routing"], ch["replenishment"], rel_options,
+                                          ch["storage"]))
+        st.metric("Variants", len(variants), help="Number of combinations of the selected options.")
+
+    with st.expander(SECTIONS["goods"]):
+        ib0, ib = base.inbound, sc.inbound
+        ib.trucks = st.checkbox("Goods arrive by truck (unloaded with the forklift at the gate)", ib0.trucks, key=k("trucks"),
+                                help="Off: deliveries simply appear at IN. On: a truck docks at a gate, a receiver fetches the forklift and "
+                                     "unloads it pallet by pallet into the inbound area (IN). Every pallet is then depalletized "
+                                     "(-> Shelf) or driven into the pallet rack, as the 'Inbound' strategy says.")
+        if ib.trucks:
+            tc = st.columns(3)
+            sc.docks = int(tc[0].number_input("Gates (trucks unloading at the same time)", 1, 10, min(10, max(1, int(base.docks))),
+                                              1, key=k("gates")))
+            ib.buffer_pallets = int(tc[1].number_input("Pallets that fit into the inbound area", 1, 500, int(ib0.buffer_pallets), 1,
+                                                       key=k("inbuf"), help="A truck waits (stays at the gate) while the inbound area is "
+                                                                            "full; a place is free again when the pallet is stored or depalletized."))
+            sources = {"deliveries": "From the generated deliveries (dummy)", "list": "Truck list (table below)", "file": "CSV file"}
+            pick_src = tc[2].selectbox("Truck plan from", list(sources.values()), index=list(sources).index(ib0.source), key=k("trsrc"))
+            ib.source = next(kk for kk, vv in sources.items() if vv == pick_src)
+            if ib.source == "deliveries":
+                c2 = st.columns(2)
+                ib.trucks_per_day = int(c2[0].number_input("Trucks per delivery day", 1, 20, int(ib0.trucks_per_day), 1, key=k("trpd")))
+                hrs = c2[1].text_input("Arrival hours (comma separated)", ", ".join(f"{h:g}" for h in ib0.hours), key=k("trhours"))
+                try:
+                    ib.hours = [float(x) for x in hrs.replace(";", ",").split(",") if x.strip()] or [8.0]
+                except ValueError:
+                    st.warning("Arrival hours: numbers separated by commas, e.g. 7, 10, 13")
+                st.caption("Every delivery row (= one pallet) of a day is put on one of these trucks in turn.")
+            elif ib.source == "list":
+                st.caption("One row = one article on a truck. pallets = number of pallets of this article; units per pallet 0 = "
+                           "a full pallet. Dummy numbers - replace them with the real truck list (or use the CSV file option).")
+                rows = [dict(truck_id=t.id, day=t.day, hour=t.hour, sku=l.sku, pallets=l.pallets, units_per_pallet=l.units_per_pallet)
+                        for t in ib0.truck_list for l in t.lines]
+                if not rows:
+                    dummy = Path("scenarios/trucks_dummy.csv")
+                    rows = pd.read_csv(dummy).head(18).to_dict("records") if dummy.exists() else []
+                cur = pd.DataFrame(rows, columns=["truck_id", "day", "hour", "sku", "pallets", "units_per_pallet"])
+                te = st.data_editor(cur, num_rows="dynamic", hide_index=True, width="stretch", key=k("trucklist"), column_config={
+                    "day": st.column_config.NumberColumn(min_value=0, step=1), "hour": st.column_config.NumberColumn(min_value=0.0, max_value=24.0, step=0.5),
+                    "pallets": st.column_config.NumberColumn(min_value=1, step=1), "units_per_pallet": st.column_config.NumberColumn(min_value=0, step=1)})
+                te = te.dropna(subset=["truck_id", "sku"])
+                byt: dict[str, Truck] = {}
+                for _, r in te.iterrows():
+                    t_ = byt.setdefault(str(r["truck_id"]), Truck(id=str(r["truck_id"]), day=int(r["day"] or 0), hour=float(r["hour"] or 8.0)))
+                    t_.lines.append(TruckLine(sku=str(r["sku"]), pallets=int(r["pallets"] or 1), units_per_pallet=int(r["units_per_pallet"] or 0)))
+                ib.truck_list = list(byt.values())
+                st.caption(f"{len(ib.truck_list)} truck(s), {int(te['pallets'].fillna(1).sum())} pallets. Article numbers as in the Master data tab (SKU00000 ...).")
+            else:
+                ib.truck_file = st.text_input("CSV file (truck_id, day, hour, sku, pallets, units_per_pallet)", ib0.truck_file or "scenarios/trucks_dummy.csv",
+                                              key=k("trfile"))
+            st.markdown("**Unloading a truck (phases)**")
+            st.caption("Per pallet; 'first' / 'last' phases are done once per truck. The forklift is fetched from FK and brought back.")
+            sc.times.unload_steps, _ = _phase_table(k("unload_steps"), base.times.unload_steps, "s per pallet", "s per unit", scope=UNLOAD_SCOPE,
+                                                    scope_help="Once per truck: opening the truck / handing over the papers.")
+        st.markdown("**Depalletizing (phases)**")
+        st.caption("A pallet that goes to the Shelf is opened first: these phases per pallet (and per unit on it). The cartons are then "
+                   "carried to the shelf places in chunks.")
+        sc.times.depal_steps, de = _phase_table(k("depal_steps"), base.times.depal_steps, "s per pallet", "s per unit")
+        dm = st.columns(2)
+        dm[0].metric("Depalletizing per pallet", f"{de['s per pallet'].sum():.0f} s")
+        dm[1].metric("... plus per unit", f"{de['s per unit'].sum():.0f} s")
+
+    with st.expander(SECTIONS["picking"]):
+        sc.log_steps = st.checkbox("Log every pick/handling step (hover text in the 2D view)", base.log_steps, key=k("logsteps"),
+                                   help="Off: about 30 % fewer events in the saved run, same results (no phase text when hovering).")
+        sc.merge_stops = st.checkbox("One stop per shelf place: lines of a tour at the same place are done together", base.merge_stops,
+                                     key=k("merge"),
+                                     help="Walking there happens once anyway. With this switch on, phases marked 'first line only' "
+                                          "(e.g. find the compartment, open the carton / bag) and 'last line only' (e.g. close "
+                                          "the carton) are done once per stop; counting, packing etc. still per line. "
+                                          "Combine with the batching method 'shared_location' to get such stops.")
+
+        tm = sc.times
+        st.caption("What a worker does at the shelf is a list of phases with seconds per order line and per unit; "
+                   "the 2D view shows the current phase and the seconds left when you hover over the worker. "
+                   "Every article type (direct / unpack / repack, set in Master data → Articles) can have its own "
+                   "pick phases and handling phases. Times are estimates until calibrated with real data.")
+
+        def phases(label, key, steps):
+            """Editable list of phases; returns (list of HandlingStep, seconds per line, seconds per unit)."""
+            lst, ed = _phase_table(k(key), steps, "s per line", "s per unit", scope=SCOPE_LABEL, scope_help="Only matters with 'One stop per shelf place'.")
+            return lst, float(ed["s per line"].sum()), float(ed["s per unit"].sum())
+
+        st.markdown("**Picking – general phases** (used by every article type without its own pick phases); the pick time is the sum of the phases")
+        tm.pick_steps, tm.pick_base, tm.pick_per_unit = phases("pick", "pick_steps", base.times.pick_steps)
+        pc = st.columns(2)
+        pc[0].metric("Pick time per line (sum)", f"{tm.pick_base:.0f} s")
+        pc[1].metric("Pick time per unit (sum)", f"{tm.pick_per_unit:.0f} s")
+
+        dists = ["lognormal", "normal"]
+        for kind, lab in (("direct", "Direct articles (taken as they are)"),
+                          ("unpack", "Unpack articles (out of the carton, label on)"),
+                          ("repack", "Repack articles (new packaging, relabel)")):
+            st.markdown(f"**{lab}**")
+            own_default = getattr(base.times, f"{kind}_pick_steps")
+            own = st.checkbox("Own pick phases for this type", own_default is not None, key=k(f"{kind}_ownpick"))
+            if own:
+                lst, _, _ = phases("pick", f"{kind}_pick", own_default if own_default is not None else base.times.pick_steps)
+                setattr(tm, f"{kind}_pick_steps", lst)
+            else:
+                setattr(tm, f"{kind}_pick_steps", None)
+            st.markdown("Handling phases after the pick" + (" (none = the article is just taken)" if kind == "direct" else ""))
+            lst, per_line, per_unit = phases(kind, f"{kind}_steps", getattr(base.times, f"{kind}_steps"))
+            setattr(tm, f"{kind}_steps", lst)
+            setattr(tm, f"{kind}_base", per_line)
+            setattr(tm, f"{kind}_per_unit", per_unit)
+            if lst:
+                hc = st.columns(4)
+                hc[0].metric("Per line", f"{per_line:.0f} s")
+                hc[1].metric("Per unit", f"{per_unit:.0f} s")
+                setattr(tm, f"{kind}_noise", hc[2].number_input("spread (sd / mean)", 0.0, 1.0, float(getattr(base.times, f"{kind}_noise")), 0.05, key=k(f"{kind}_n")))
+                setattr(tm, f"{kind}_dist", hc[3].selectbox("distribution", dists, index=dists.index(getattr(base.times, f"{kind}_dist")), key=k(f"{kind}_d"),
+                                                            help="lognormal: never negative, rare long outliers. normal: symmetric, cut off at 10 % of the mean."))
+
+    with st.expander(SECTIONS["packing"]):
+        sc.pack_by_steps = st.checkbox("Pack in phases (the list below)", base.pack_by_steps, key=k("packsteps"),
+                                       help="Walkers only: the picker packs the order himself after dropping the pick, at a pack "
+                                            "station (wait if all are busy). Otherwise: the pack task takes the sum of the "
+                                            "phases instead of 'pack_base + pack_per_line'. Off: walker-only orders are "
+                                            "handed over without a packing step.")
+        st.caption("Phases one after the other; every phase has its time per order and per order line, and optionally a "
+                   "place the worker walks to first. The walk is shown in the 2D view, the phase when you hover over the worker.")
+        places = ["", "PACK", "OUT", "RET", "IN", "GB", "PROD"]
+        sc.times.pack_steps, ped = _phase_table(k("pack_steps"), base.times.pack_steps, "s per order", "s per order line", walk_places=places)
+        pm = st.columns(3)
+        pm[0].metric("Per order", f"{ped['s per order'].sum():.0f} s")
+        pm[1].metric("Per order line", f"{ped['s per order line'].sum():.0f} s")
+        pm[2].metric("Typical order (2 lines)", f"{ped['s per order'].sum() + 2 * ped['s per order line'].sum():.0f} s")
+
+    d0_ = base.disruptions
+    with st.expander(SECTIONS["layout"]):
         if sc.layout.building_plan:
             st.caption("Building floor plan as background (12 shelf columns × 22 positions). Aisles and positions are "
                        "fixed by the plan; edit node positions and the walking graph in the '2D view' tab.")
+            st.markdown("**Pallet rack (rows 13 to 20)**")
+            st.caption("Up to 8 rows of real pallet racks (Euro pallets, no compartments) to the LEFT of the shelf columns, with "
+                       "a walking aisle per two rows (W7: A13 right, A14 left; W8: A15/A16; W9: A17/A18; W10: A19/A20) and the forklift station FK at the top. "
+                       "Deliveries go to the Shelf or onto the rack as a pallet - set the rule in '" + ref("strategies") + "' (Inbound). "
+                       "Pickers may take single cartons from the rack; inbound walkers bring pallets with the forklift and "
+                       "replenish the Shelf from the rack (Replenishment strategy). Needs 'walker only' (plan).")
+            pc = st.columns(3)
+            sc.layout.pallet_rows = int(pc[0].selectbox("Pallet rows", list(range(9)), index=int(base.layout.pallet_rows), key=k("pallet_rows"),
+                                                        help="0 = no pallet rack. Two rows share one aisle: 2 = rows 13+14, 8 = rows 13-20 (4 aisles)."))
+            if sc.layout.pallet_rows:
+                sc.layout.pallet_positions = int(pc[1].number_input("Bays per row", 2, 60, int(base.layout.pallet_positions), 1, key=k("pallet_pos")))
+                sc.layout.pallet_levels = int(pc[2].number_input("Levels (pallet places per bay)", 1, 8, int(base.layout.pallet_levels), 1,
+                                                                 key=k("pallet_lvl")))
+                sc.forklifts = int(st.number_input("Forklifts (at the top; walkers use them for pallets)", 1, 10, max(1, int(base.forklifts)), 1,
+                                                   key=k("pallet_fk")))
+                sc.forklift_speed = float(st.number_input("Forklift speed [m/s]", 0.5, 6.0, float(base.forklift_speed), 0.25, key=k("pallet_fks")))
+                sc.pick_from_rack = st.checkbox("Pickers may take single cartons from the rack", base.pick_from_rack, key=k("pallet_pick"),
+                                                help="Off: the rack is only a reserve that is refilled to the Shelf (replenishment). "
+                                                     "Higher levels take longer (times: rack_pick_level_s, see " + ref("picking") + " / YAML).")
+                st.caption(f"{sc.layout.pallet_rows * sc.layout.pallet_positions * sc.layout.pallet_levels} pallet places "
+                           f"({sc.layout.pallet_rows} row(s) × {sc.layout.pallet_positions} bays × {sc.layout.pallet_levels} levels); "
+                           "one article per place.")
         else:
             sc.layout.aisles = st.slider("Aisles", 4, max(16, base.layout.aisles), base.layout.aisles, key=k("aisles"))
             sc.layout.positions = st.slider("Positions per aisle", 10, max(40, base.layout.positions),
                                             base.layout.positions, key=k("positions"))
-    d0_ = base.disruptions
-    with col_dis.expander("Disruptions"):
+    with flow_slot:
+        from warehousesim.ui.flowchart import flow_spec
+        st.markdown("**Process and strategies (flowchart)**")
+        spec_ = flow_spec(sc, {c_: [x[0] for x in v_] for c_, v_ in ch.items()},
+                        [x[0] or _name_of(x[1]) for x in rel_options], len(variants))
+        fh = st.slider("Flowchart height (px)", 400, 1400, 600, 50, key=k("flow_h"),
+                       help="Inside the chart: mouse wheel = zoom, drag = move, buttons: + / - / fit / 100 %.")
+        from warehousesim.ui.flowchart import flow_html
+        st.iframe(flow_html(spec_), height=int(fh))
+    with st.expander(SECTIONS["disruptions"]):
         sc.disruptions.absence_prob = st.slider("Absence per worker and day", 0.0, 0.5, float(d0_.absence_prob), 0.05,
                                                 key=k("abs"))
-        sc.disruptions.forklift_mtbf_h = float(st.slider("Forklift breakdown every … h (0 = off)", 0, 48,
-                                                         int(d0_.forklift_mtbf_h), 4, key=k("fk")))
+        if not base.walker_only:
+            sc.disruptions.forklift_mtbf_h = float(st.slider("Forklift breakdown every … h (0 = off)", 0, 48,
+                                                             int(d0_.forklift_mtbf_h), 4, key=k("fk")))
         sc.disruptions.surge_day = int(st.number_input("Demand surge on day (-1 = off)", -1, 60, int(d0_.surge_day),
                                                        key=k("sday")))
         sc.disruptions.surge_factor = st.slider("Surge factor", 1.0, 3.0, float(d0_.surge_factor), 0.25, key=k("sfac"))
 
-    with st.expander("Advanced (YAML)"):
+    with st.expander(SECTIONS["stock"]):
+        from warehousesim.ui import initial_stock as init_ui
+        sc = init_ui.render(st, sc, _workload(Scenario(workload=sc.workload, seed=sc.seed).model_dump_json()).skus,
+                            _layout(sc.model_dump_json(), _plan_stamp()), _PLAN_DIR / "initial_stock.csv")
+
+    with st.expander(SECTIONS["advanced"]):
         st.caption("Override any parameter – enter only the keys you want to change. Names and defaults: see the "
                    "full configuration on the right or scenarios/baseline.yaml.")
         ov_l, ov_r = st.columns(2, gap="large")
@@ -139,263 +543,85 @@ with tab_par:
         with ov_r.container(height=420):
             st.code(dump_yaml(sc), "yaml")
 
-days = sc.workload.days
-layout = _layout(sc.model_dump_json())
-ev, horizon = _run(sc.model_dump_json())
-K = kpis(ev, horizon)
-run_info.caption(f"Scenario **{name}** · {days} days · {sc.workload.orders:,} orders · {sc.workload.skus:,} SKUs · "
-                 f"seed {sc.seed} · putaway {_name_of(sc.strategies.putaway)} · "
-                 f"dispatching {_name_of(sc.strategies.dispatching)} — change in the 'Parameters' tab")
+    with summary_slot:
+        ib_, ly_ = sc.inbound, sc.layout
+        st.info("  ·  ".join([
+            f"**{sc.workload.days} days**, {sc.workload.orders:,} orders, {sc.workload.skus:,} articles",
+            (f"goods by truck ({ib_.trucks_per_day}/day, {sc.docks} gate(s), {ib_.buffer_pallets} pallets in IN)" if ib_.trucks and ib_.source == "deliveries"
+             else f"goods by truck ({ib_.source}, {sc.docks} gate(s), {ib_.buffer_pallets} pallets in IN)" if ib_.trucks
+             else "goods appear at IN (trucks off)"),
+            (f"pallet rack {ly_.pallet_rows} rows / {ly_.pallet_rows * ly_.pallet_positions * ly_.pallet_levels} places" if ly_.pallet_rows else "no pallet rack"),
+            f"{len(variants)} strategy combination(s)"]))
+        if not ly_.pallet_rows and any(x[0] != "shelf_only" for x in ch["storage"]):
+            st.warning(f"The 'Inbound: Shelf or pallet rack' strategy has no effect without pallet rows ({ref('layout')}).")
+    st.divider()
+    st.subheader("Add to the queue")
+    qa = st.columns([3, 1, 1, 2])
+    prefix = qa[0].text_input("Name (optional)", "", key=k("qprefix"), placeholder="e.g. batching test")
+    n_rep = int(qa[1].number_input("Repetitions", 1, 100, 1, key=k("qrep"),
+                                   help="Every variant is run with the seeds seed, seed+1, … (same data per seed, so variants "
+                                        "can be compared in pairs in KPIs → Compare runs)."))
+    qa[2].metric("Runs", len(variants) * n_rep)
+    if qa[3].button(f"Add {len(variants) * n_rep} run(s) to the queue", type="primary",
+                    disabled=_user_queue_running()):
+        qj = st.session_state.setdefault("queue_jobs", [])
+        varying = [i for i, opts_ in enumerate([ch["putaway"], ch["dispatching"], ch["routing"], ch["replenishment"], rel_options,
+                                                    ch["storage"]])
+                   if len(opts_) > 1]
+        for combo in variants:
+            for rep in range(n_rep):
+                s2 = sc.model_copy(deep=True)
+                s2.seed = sc.seed + rep
+                (s2.strategies.putaway, s2.strategies.dispatching, s2.strategies.routing,
+                 s2.strategies.replenishment) = (combo[0][1], combo[1][1], combo[2][1], combo[3][1])
+                s2.strategies.release = combo[4][1]
+                s2.strategies.storage = combo[5][1]
+                parts = [combo[i][0] or rel_name for i in varying]
+                label = " / ".join(parts) if parts else "plan"
+                label = f"{prefix.strip()} {label}".strip() if prefix.strip() else label
+                if n_rep > 1:
+                    label += f" (seed {s2.seed})"
+                qj.append((label, s2.model_dump_json()))
+        st.toast(f"{len(variants) * n_rep} run(s) added. Start the queue in 'Simulation' → '2D view'.")
 
-with tab_kpi:
-    c = st.columns(5)
-    c[0].metric("Orders shipped", f"{K['orders_shipped']:,}", f"of {K['orders_arrived']:,}")
-    c[1].metric("On-time rate", f"{K['on_time_rate']:.1%}")
-    c[2].metric("Mean lead time", f"{K['lead_time_h_mean']:.1f} h", f"P95 {K['lead_time_h_p95']:.1f} h")
-    c[3].metric("Distance walked", f"{K['walked_km_total']:.0f} km")
-    c[4].metric("Short lines", K["lines_short"])
-    wt = worker_table(ev, horizon)
-    l, r = st.columns(2)
-    ot = order_table(ev).dropna(subset=["shipped"])
-    l.plotly_chart(px.histogram(ot, x="lead_h", nbins=48, title="Lead time per order (h)"),
-                   width="stretch")
-    r.plotly_chart(px.bar(wt.reset_index(), x="worker", y="utilization", color="role",
-                          title="Utilization (relative to shift time)"), width="stretch")
-    q = queue_series(ev)
-    st.plotly_chart(px.line(q.reset_index(), x="bin", y=list(q.columns),
-                            title="Open tasks (queues)").update_xaxes(title="Seconds"),
-                    width="stretch")
-    c2 = st.columns(4)
-    c2[0].metric("Waiting time in aisles", f"{K['aisle_wait_h_total']:.1f} h")
-    c2[1].metric("Waiting time at pack stations", f"{K['pack_wait_h_total']:.1f} h")
-    c2[2].metric("Replenishment tasks", K["replenishments"])
-    c2[3].metric("Mean putaway waiting time", f"{K['putaway_wait_min_mean']/60:.1f} h")
-    st.dataframe(wt.round(3))
-
-with tab_anim:
-    st.caption("Building floor plan with walking nodes (blue), shelf nodes (orange), zones, shelf fill level and "
-               "workers. Shelf and walking nodes are separate graph layers. Worker colours: blue picking, "
-               "orange putaway, green packing, dark red Gitterboxen to production, purple returns, grey idle.")
-    c = st.columns(4)
-    day = c[0].number_input("Day", 0, days + 1, min(1, days))
-    start_h = c[1].slider("Start (hour)", 0.0, 23.5, 8.0, 0.5)
-    win = c[2].slider("Window (min)", 10, 240, 60, 10)
-    step = c[3].slider("Frame interval (s)", 10, 120, 30, 10)
-    t0 = day * DAY + start_h * 3600
-    times = list(range(int(t0), int(t0 + win * 60), step))
-    rp = Replay(ev, layout)
-    view_mode = st.segmented_control("Layout view", ["Standard", "Detailed"], key="warehouse_layout_view")
-    detailed_shelf_view = view_mode == "Detailed"
-    shelf_sublocation_count = 2
-    shelf_sublocation_dims_cm = [(100.0, 60.0, 66.0), (100.0, 60.0, 66.0)]
-
-    if detailed_shelf_view:
-        import json
-        from pathlib import Path
-        with st.expander("Detailed shelf sublocations", expanded=True):
-            draft_path = Path(__file__).resolve().parents[2] / "assets" / "shelf_locations.draft.json"
-            global_path = Path(__file__).resolve().parents[2] / "assets" / "shelf_locations.json"
-            if "plan_location_calibration" in st.session_state:
-                category_mapping = st.session_state.plan_location_calibration
-            elif draft_path.exists():
-                category_mapping = json.loads(draft_path.read_text(encoding="utf-8"))
+    with st.expander("… or add all runs of an experiment plan file (Excel / CSV; one row = one run)"):
+        from warehousesim.experiments.plan import build_runs, read_plan
+        busy = _user_queue_running()
+        pf = st.file_uploader("Plan file (columns: run, seeds, base and any parameter path, e.g. strategies.putaway)",
+                              type=["csv", "txt", "xlsx"], key="queue_plan", disabled=busy)
+        if pf is not None and st.button("Add the runs of this plan", disabled=busy):
+            try:
+                runs_, errs_ = build_runs(read_plan(pf, pf.name), sc)
+            except Exception as e:
+                runs_, errs_ = [], [f"File cannot be read: {e}"]
+            if errs_:
+                st.error("Invalid plan:\n\n" + "\n".join(f"- {x}" for x in errs_))
             else:
-                category_mapping = {}
+                qj = st.session_state.setdefault("queue_jobs", [])
+                for r_ in runs_:
+                    for sd in r_.seeds:
+                        s_ = r_.scenario.model_copy(deep=True)
+                        s_.seed = sd
+                        qj.append((r_.name if len(r_.seeds) == 1 else f"{r_.name}-s{sd}", s_.model_dump_json()))
+                st.toast(f"{sum(len(r_.seeds) for r_ in runs_)} run(s) added from the plan.")
 
-            sublocation_categories = dict(category_mapping.setdefault("sublocation_categories", {
-                "standard": {"name": "Standard", "width_cm": 100.0,
-                             "length_cm": 60.0, "height_cm": 66.0}
-            }))
-            location_categories = dict(category_mapping.setdefault("location_categories", {
-                "standard": {"name": "Standard", "sublocations": [
-                    {"category": "standard", "overrides": {}},
-                    {"category": "standard", "overrides": {}},
-                ]}
-            }))
-            assignments = dict(category_mapping.setdefault("location_category_assignments", {}))
-            overrides = dict(category_mapping.setdefault("location_sublocation_overrides", {}))
+layout = _layout(sc.model_dump_json(), _plan_stamp())
 
-            subcategory_rows = []
-            for category_id, category in sublocation_categories.items():
-                subcategory_rows.append({
-                    "Category ID": category_id,
-                    "Name": category.get("name", category_id),
-                    "Width cm": float(category.get("width_cm", 100.0)),
-                    "Length cm": float(category.get("length_cm", 60.0)),
-                    "Height cm": float(category.get("height_cm", 66.0)),
-                })
-            subcategory_editor = st.data_editor(
-                pd.DataFrame(subcategory_rows), key="sublocation_category_editor",
-                hide_index=True, width="stretch", num_rows="dynamic",
-                column_config={
-                    "Category ID": st.column_config.TextColumn(required=True),
-                    "Name": st.column_config.TextColumn(required=True),
-                    "Width cm": st.column_config.NumberColumn(min_value=1.0, step=1.0),
-                    "Length cm": st.column_config.NumberColumn(min_value=1.0, step=1.0),
-                    "Height cm": st.column_config.NumberColumn(min_value=1.0, step=1.0),
-                })
+with m_art:
+    st.caption("Master data of the articles: where each article is stored (fixed place or chaotic) and how it is handled "
+               "(direct / unpack / repack). Saved to assets/article_table.csv and used by every run.")
+    from warehousesim.ui import articles as article_editor
+    article_editor.render(st, _workload(Scenario(workload=sc.workload, seed=sc.seed).model_dump_json()).skus,
+                          _layout(sc.model_dump_json(), _plan_stamp()), _PLAN_DIR / "article_table.csv")
 
-            location_category_rows = []
-            for category_id, category in location_categories.items():
-                template = ",".join(
-                    item if isinstance(item, str) else item.get("category", "standard")
-                    for item in category.get("sublocations", [])
-                )
-                location_category_rows.append({
-                    "Location category ID": category_id,
-                    "Name": category.get("name", category_id),
-                    "Sublocation category IDs": template,
-                })
-            location_category_editor = st.data_editor(
-                pd.DataFrame(location_category_rows), key="location_category_editor",
-                hide_index=True, width="stretch", num_rows="dynamic",
-                column_config={
-                    "Location category ID": st.column_config.TextColumn(required=True),
-                    "Name": st.column_config.TextColumn(required=True),
-                    "Sublocation category IDs": st.column_config.TextColumn(
-                        help="Comma-separated sublocation category IDs. Order defines sublocation order."),
-                })
-
-            shelf_names = [name for name in layout.names if layout.meta[name]["zone"] == "storage"]
-            location_ids = list(location_categories)
-            assignment_rows = []
-            for shelf_name in shelf_names:
-                assignment_rows.append({
-                    "Shelf location": shelf_name,
-                    "Location category": assignments.get(shelf_name, "standard"),
-                    "Similar to location": "",
-                })
-            assignment_editor = st.data_editor(
-                pd.DataFrame(assignment_rows), key="location_category_assignment_editor",
-                hide_index=True, height=260, width="stretch", num_rows="fixed",
-                disabled=["Shelf location"],
-                column_config={
-                    "Location category": st.column_config.SelectboxColumn(options=location_ids),
-                    "Similar to location": st.column_config.SelectboxColumn(options=[""] + shelf_names),
-                })
-
-            override_rows = []
-            subcategory_ids = list(sublocation_categories)
-            for shelf_name in shelf_names:
-                configured = overrides.get(shelf_name)
-                if not isinstance(configured, list):
-                    category_id = assignments.get(shelf_name, "standard")
-                    category = location_categories.get(category_id, location_categories["standard"])
-                    configured = []
-                    for item in category.get("sublocations", []):
-                        subcategory_id = item if isinstance(item, str) else item.get("category", "standard")
-                        subcategory = sublocation_categories.get(subcategory_id,
-                                                                  sublocation_categories.get("standard", {}))
-                        configured.append({
-                            "category": subcategory_id,
-                            "width_cm": subcategory.get("width_cm", 100.0),
-                            "length_cm": subcategory.get("length_cm", 60.0),
-                            "height_cm": subcategory.get("height_cm", 66.0),
-                        })
-                for sublocation_index, item in enumerate(configured, start=1):
-                    override_rows.append({
-                        "Shelf location": shelf_name,
-                        "Sublocation": sublocation_index,
-                        "Category": item.get("category", "standard"),
-                        "Width cm": float(item.get("width_cm", 100.0)),
-                        "Length cm": float(item.get("length_cm", 60.0)),
-                        "Height cm": float(item.get("height_cm", 66.0)),
-                    })
-            override_editor = st.data_editor(
-                pd.DataFrame(override_rows), key="location_sublocation_override_editor",
-                hide_index=True, height=300, width="stretch", num_rows="dynamic",
-                disabled=["Shelf location", "Sublocation"],
-                column_config={
-                    "Category": st.column_config.SelectboxColumn(options=subcategory_ids),
-                    "Width cm": st.column_config.NumberColumn(min_value=1.0, step=1.0),
-                    "Length cm": st.column_config.NumberColumn(min_value=1.0, step=1.0),
-                    "Height cm": st.column_config.NumberColumn(min_value=1.0, step=1.0),
-                })
-
-            if st.button("Save location and sublocation categories", key="save_location_categories"):
-                subcategories = {}
-                for _, row in subcategory_editor.iterrows():
-                    category_id = str(row["Category ID"]).strip()
-                    if not category_id:
-                        continue
-                    subcategories[category_id] = {
-                        "name": str(row["Name"]).strip() or category_id,
-                        "width_cm": float(row["Width cm"]),
-                        "length_cm": float(row["Length cm"]),
-                        "height_cm": float(row["Height cm"]),
-                    }
-
-                location_category_map = {}
-                for _, row in location_category_editor.iterrows():
-                    category_id = str(row["Location category ID"]).strip()
-                    if not category_id:
-                        continue
-                    template_ids = [item.strip() for item in str(row["Sublocation category IDs"]).split(",")
-                                    if item.strip()]
-                    location_category_map[category_id] = {
-                        "name": str(row["Name"]).strip() or category_id,
-                        "sublocations": [
-                            {"category": template_id if template_id in subcategories else "standard",
-                             "overrides": {}}
-                            for template_id in template_ids
-                        ] or [{"category": "standard", "overrides": {}}],
-                    }
-
-                assignment_map = {}
-                assignment_lookup = {
-                    row["Shelf location"]: row["Location category"]
-                    for _, row in assignment_editor.iterrows()
-                }
-                for _, row in assignment_editor.iterrows():
-                    location_name = row["Shelf location"]
-                    similar_location = str(row["Similar to location"]).strip()
-                    if similar_location:
-                        assignment_map[location_name] = assignment_lookup.get(similar_location, "standard")
-                    else:
-                        assignment_map[location_name] = str(row["Location category"])
-
-                override_map = {}
-                for _, row in override_editor.iterrows():
-                    location_name = str(row["Shelf location"])
-                    override_map.setdefault(location_name, []).append({
-                        "category": str(row["Category"]),
-                        "width_cm": float(row["Width cm"]),
-                        "length_cm": float(row["Length cm"]),
-                        "height_cm": float(row["Height cm"]),
-                    })
-
-                if "standard" not in subcategories:
-                    subcategories["standard"] = {"name": "Standard", "width_cm": 100.0,
-                                                  "length_cm": 60.0, "height_cm": 66.0}
-                if "standard" not in location_category_map:
-                    location_category_map["standard"] = {
-                        "name": "Standard", "sublocations": [
-                            {"category": "standard", "overrides": {}},
-                            {"category": "standard", "overrides": {}},
-                        ]}
-
-                category_mapping["sublocation_categories"] = subcategories
-                category_mapping["location_categories"] = location_category_map
-                category_mapping["location_category_assignments"] = assignment_map
-                category_mapping["location_sublocation_overrides"] = override_map
-                serialized = json.dumps(category_mapping, indent=2)
-                draft_path.write_text(serialized, encoding="utf-8")
-                global_path.write_text(serialized, encoding="utf-8")
-                st.session_state["plan_location_calibration"] = category_mapping
-                st.cache_resource.clear()
-                st.session_state.clear()
-                st.rerun()
-
-            shelf_sublocation_count = 2
-            shelf_sublocation_dims_cm = [(100.0, 60.0, 66.0), (100.0, 60.0, 66.0)]
-
-    st.plotly_chart(warehouse_figure(
-        rp, [float(t) for t in times],
-        detailed_shelf_view=detailed_shelf_view,
-        shelf_sublocation_count=shelf_sublocation_count,
-        shelf_sublocation_dims_cm=shelf_sublocation_dims_cm,
-    ), width="stretch")
-
+with m_lay:
+    c = st.columns(4)
+    c[0].metric("Storage slots", f"{layout.n_slots:,}")
+    c[1].metric("Volume", f"{layout.slot_vol.sum()/1000:,.0f} m³")
+    c[2].metric("Distance inbound → packing", f"{layout.dist(layout.IN, layout.PACK):.0f} m")
+    c[3].metric("Mean distance packing → slot", f"{layout.D[layout.PACK, layout.slot_node].mean():.0f} m")
+    st.caption("Positions of shelves, walking nodes and zones on the building plan, and the walking graph. "
+               "The result is shown in the 'Simulation' tab under '2D view'.")
     with st.expander("Calibrate shelf and walking positions"):
         import json
         from pathlib import Path
@@ -437,47 +663,39 @@ with tab_anim:
         with st.form("delete_node_form"):
             import networkx as nx
             st.markdown("**Delete node**")
-            delete_kind = st.segmented_control("Node type to delete", ["Walking", "Shelf"], key="delete_node_kind")
-            delete_candidates = walking_candidates if delete_kind == "Walking" else shelf_candidates
-            node_to_delete = st.selectbox("Node", delete_candidates, key="node_to_delete")
-            cascade_count = 0
-            if delete_kind == "Walking" and node_to_delete in layout.graph:
-                cascade_count = sum(layout.meta[n]["zone"] == "storage" for n in layout.graph.neighbors(node_to_delete))
-            st.caption(f"Deleting also removes {cascade_count} directly attached shelf nodes."
-                       if cascade_count else "The node is removed from the coordinates, the graph and the simulation.")
-            confirm_delete = st.checkbox(f"Really delete {node_to_delete}", key="confirm_node_delete")
+            all_nodes = sorted(shelf_candidates + walking_candidates)
+            kind_of = {n: ("shelf" if layout.meta[n]["zone"] == "storage" else "walking") for n in all_nodes}
+            node_to_delete = st.selectbox("Node (type to search, shelf or walking)", all_nodes, index=None,
+                                          placeholder="e.g. A1_16 or W3_5", key="node_to_delete",
+                                          format_func=lambda n: f"{n}  ({kind_of[n]})")
+            st.caption("Only this node is removed, together with its connections. Shelves or walking nodes next to it stay. "
+                       "Everything else must stay connected to the rest of the warehouse, otherwise deleting is refused.")
+            confirm_delete = st.checkbox("Yes, delete this node", key="confirm_node_delete")
             delete_submitted = st.form_submit_button("Delete node")
         if delete_submitted:
-            if not confirm_delete:
+            if not node_to_delete:
+                st.error("Please choose a node.")
+            elif not confirm_delete:
                 st.error("Please confirm the deletion.")
             else:
-                remaining_walkers = [name for name in walking_candidates if name != node_to_delete]
-                if delete_kind == "Walking":
-                    candidate_graph = nx.Graph()
-                    candidate_graph.add_nodes_from(remaining_walkers)
-                    candidate_graph.add_edges_from(
-                        (a, b) for a, b in layout.graph.edges
-                        if a in remaining_walkers and b in remaining_walkers)
-                    if len(remaining_walkers) > 1 and not nx.is_connected(candidate_graph):
-                        st.error("This walking node cannot be deleted: the walking graph would be split.")
-                        st.stop()
-
+                rest = nx.Graph()
+                rest.add_nodes_from(n for n in layout.graph.nodes if n != node_to_delete)
+                rest.add_edges_from((a_, b_) for a_, b_ in layout.graph.edges if node_to_delete not in (a_, b_))
+                if not nx.is_connected(rest):
+                    comps = sorted(nx.connected_components(rest), key=len)[:-1]
+                    cut = sorted(n for c_ in comps for n in c_)
+                    st.error(f"{node_to_delete} cannot be deleted: {len(cut)} node(s) would lose their connection "
+                             f"to the warehouse ({', '.join(cut[:12])}{' …' if len(cut) > 12 else ''}). "
+                             "Connect them elsewhere first (walking graph editor) or delete them first.")
+                    st.stop()
                 deleted = set(mapping["deleted_nodes"])
                 deleted.add(node_to_delete)
-                if delete_kind == "Walking" and node_to_delete in layout.graph:
-                    deleted.update(
-                        name for name in layout.graph.neighbors(node_to_delete)
-                        if layout.meta[name]["zone"] == "storage"
-                    )
                 mapping["deleted_nodes"] = sorted(deleted)
                 mapping["shelf_locations"].pop(node_to_delete, None)
                 mapping["walking_locations"].pop(node_to_delete, None)
-                for removed in list(deleted):
-                    mapping["shelf_locations"].pop(removed, None)
-                    mapping["walking_locations"].pop(removed, None)
                 if "graph_edges" in mapping:
                     mapping["graph_edges"] = [edge for edge in mapping["graph_edges"]
-                                              if edge["from"] not in deleted and edge["to"] not in deleted]
+                                              if node_to_delete not in (edge["from"], edge["to"])]
                 serialized = json.dumps(mapping, indent=2)
                 draft_path.write_text(serialized, encoding="utf-8")
                 (plan_path.parent / "shelf_locations.json").write_text(serialized, encoding="utf-8")
@@ -568,8 +786,8 @@ with tab_anim:
                         "Zone": "zone_locations",
                     }[row["Node type"]]
                     mapping[mapping_key][row["Node ID"]] = [float(row["X"]), float(row["Y"])]
-                draft_path.write_text(json.dumps(mapping, indent=2), encoding="utf-8")
-                st.success("Coordinates applied")
+                _save_positions(mapping)
+                st.success("Coordinates applied - the simulation uses them now")
 
             cal_fragment = go.Figure()
             if plan_path.exists():
@@ -665,7 +883,7 @@ with tab_anim:
         mapping = st.session_state.plan_location_calibration
 
         def save_calibration_draft():
-            draft_path.write_text(json.dumps(mapping, indent=2), encoding="utf-8")
+            _save_positions(mapping)
         selected_xy = st.session_state.get("calibration_selected_xy")
         if selected_xy:
             st.info(f"Selected image coordinate: ({selected_xy[0]}, {selected_xy[1]})")
@@ -786,7 +1004,12 @@ with tab_anim:
             out = Path(__file__).resolve().parents[2] / "assets" / "shelf_locations.json"
             out.write_text(json.dumps(mapping, indent=2), encoding="utf-8")
             st.cache_resource.clear()
+            st.cache_data.clear()
             st.success(f"Saved: {out}")
+
+        st.divider()
+        from warehousesim.ui import compartments
+        compartments.render(st, mapping, layout, _save_positions, n_skus=sc.workload.skus)
 
     with st.expander("Edit walking graph"):
         import networkx as nx
@@ -860,46 +1083,7 @@ with tab_anim:
                 st.session_state.clear()
                 st.rerun()
 
-with tab_cmp:
-    st.caption("Same data and random numbers for all variants (fair comparison). Other settings come from the Parameters tab.")
-    pa = st.multiselect("Putaway", list(REGISTRY["putaway"]), ["random", "nearest", "abc"])
-    di = st.multiselect("Dispatching", list(REGISTRY["dispatching"]), ["fifo", "nearest", "edd"])
-    ro = st.multiselect("Pick routing", list(REGISTRY["routing"]), ["nearest_neighbor"])
-    if st.button("Start comparison") and pa and di and ro:
-        rows, prog = [], st.progress(0.0)
-        combos = list(itertools.product(pa, di, ro))
-        for i, (p_, d_, r_) in enumerate(combos):
-            s2 = sc.model_copy(deep=True)
-            s2.strategies.putaway, s2.strategies.dispatching, s2.strategies.routing = p_, d_, r_
-            e2, h2 = _run(s2.model_dump_json())
-            rows.append({"putaway": p_, "dispatching": d_, "routing": r_, **kpis(e2, h2)})
-            prog.progress((i + 1) / len(combos))
-        st.session_state["cmp"] = pd.DataFrame(rows)
-    if "cmp" in st.session_state:
-        df = st.session_state["cmp"]
-        show = ["putaway", "dispatching", "routing", "on_time_rate", "lead_time_h_mean", "lead_time_h_p95",
-                "walked_km_total", "putaway_wait_min_mean", "util_picker", "util_driver", "util_packer"]
-        st.dataframe(df[[c for c in show if c in df]].round(3), width="stretch")
-        df["variant"] = df.putaway + " / " + df.dispatching + " / " + df.routing
-        st.plotly_chart(px.bar(df, x="variant", y="walked_km_total", title="Distance walked (km)"),
-                        width="stretch")
-
-with tab_cmp:
-    st.divider()
-    st.subheader("Find minimum staffing")
-    tgt = st.slider("Target on-time rate", 0.80, 1.0, 0.98, 0.01)
-    if st.button("Start staffing search"):
-        from warehousesim.experiments.optimize import min_staffing
-        prog2 = st.progress(0.0)
-        tab, best = min_staffing(sc, pickers=(1, 2, 3, 4), drivers=(1, 2), packers=(1, 2), seeds=(sc.seed,), target_on_time=tgt,
-                                 progress=lambda f: prog2.progress(f))
-        if best is None:
-            st.warning("No scenario in the search space reaches the target.")
-        else:
-            st.success(f"Smallest feasible crew per shift (pickers/drivers/packers): {best.staffing}")
-        st.dataframe(tab[["staffing", "heads", "feasible", "on_time_rate", "lead_time_h_mean", "lead_time_h_p95", "util_picker"]].round(3), width="stretch")
-
-with tab_real:
+with m_real:
     st.caption("Import a folder of WMS CSV files, replay it in the model and validate against the observed results "
                "(format: docs/real-data.md). Example: examples/fake_real (an invented 'reality').")
     folder = st.text_input("Folder", "examples/fake_real")
@@ -928,95 +1112,226 @@ with tab_real:
         d = v0.daily.melt("day", ["real_shipped", "sim_shipped"], var_name="Source", value_name="Orders")
         st.plotly_chart(px.line(d, x="day", y="Orders", color="Source", title="Orders shipped per day"), width="stretch")
 
-with tab_insp:
-    from warehousesim.ui import inspect as ins
-    st.subheader("Order")
-    shipped = ev[ev.event == "shipped"].order_id.dropna().unique()
-    if len(shipped):
-        oid = st.selectbox("Order", list(shipped[:2000]), index=min(10, len(shipped) - 1))
-        l, r = st.columns([3, 2])
-        l.dataframe(ins.order_events(ev, oid), width="stretch", hide_index=True)
-        steps = ins.order_steps(ev, oid)
-        r.plotly_chart(px.bar(steps, x="Hours", y="Stage", orientation="h", title="Where the time goes"), width="stretch")
-    st.subheader("Worker day")
-    wid = sorted(ev[ev.event == "worker_defined"].worker)
-    c = st.columns(2)
-    w_sel = c[0].selectbox("Worker", wid)
-    d_sel = c[1].number_input("Day ", 0, days, min(1, days))
-    fig = ins.worker_gantt(ev, w_sel, int(d_sel))
-    if fig:
-        st.plotly_chart(fig, width="stretch")
+days = sc.workload.days
+from warehousesim import runs as run_store
+saved = run_store.list_runs()
+ev = horizon = K = run_layout = None
+chosen = []
+if saved:
+    labels = {m["id"]: f"{m['created'].replace('T', ' ')} · {m['name']} · {m['days']} d, {m['orders']:,} orders, seed {m['seed']}"
+              for m in saved}
+    cur_pick = [i for i in st.session_state.get("results_pick", []) if i in labels]
+    if "results_pick" not in st.session_state or (not cur_pick and st.session_state.get("results_pick")):
+        cur_pick = [saved[0]["id"]]                                # newest run unless the user chose others
+    st.session_state["results_pick"] = cur_pick
+
+    def _select_all():
+        st.session_state["results_pick"] = list(labels)
+
+    def _delete_chosen():
+        for i_ in st.session_state.get("results_pick", []):
+            run_store.delete_run(i_)
+        st.session_state["results_pick"] = []
+        st.session_state["confirm_del"] = False
+        st.cache_data.clear()
+
+    with kpi_head:
+        chosen = st.multiselect("Runs to analyse (one run: details; several: comparison in 'Compare runs')", list(labels),
+                                format_func=labels.get, key="results_pick")
+        bc = st.columns([1, 1, 4])
+        bc[0].button("Select all", on_click=_select_all)
+        if bc[1].button("Delete selected…", disabled=not chosen):
+            st.session_state["confirm_del"] = True
+        if st.session_state.get("confirm_del") and chosen:
+            st.warning(f"Delete {len(chosen)} saved run(s) including their files in runs/? This cannot be undone.")
+            dc = st.columns([1, 1, 4])
+            dc[0].button("Yes, delete", type="primary", on_click=_delete_chosen)
+            if dc[1].button("Cancel"):
+                st.session_state["confirm_del"] = False
+                st.rerun()
+        if chosen:
+            run_id = chosen[0] if len(chosen) == 1 else st.selectbox(
+                "Run shown in the detail tabs (Overview, Order, Worker day, Bottlenecks)", chosen, format_func=labels.get)
+            meta_, run_json, ev, K = _load_saved(run_id)
+            horizon, days = meta_["t_end"], meta_["days"]
+            run_layout = _layout(run_json, _plan_stamp())
+            st.caption(f"Detail run: **{meta_['name']}** ({meta_['created'].replace('T', ' ')}) · {meta_['days']} days · "
+                       f"{meta_['orders']:,} orders · seed {meta_['seed']} · folder runs/{run_id}")
+        else:
+            st.info("Select at least one saved run.")
+else:
+    with kpi_head:
+        st.info("No saved run yet. Collect runs at the bottom of the 'Simulation run' tab, start them in 'Simulation' → "
+                "'2D view'; the results are saved when a run is finished and show up here.")
+
+with k_over:
+    if ev is None:
+        st.info("No saved run to show yet.")
     else:
-        st.info("No tasks on this day.")
-    st.subheader("Bottlenecks")
-    l, r = st.columns(2)
-    l.plotly_chart(px.bar(ins.aisle_wait_by_aisle(ev, layout), title="Waiting time at aisle entry (h)"), width="stretch")
-    r.plotly_chart(ins.pick_heatmap(ev, layout), width="stretch")
-
-with tab_lay:
-    import plotly.graph_objects as go
-    nd = layout.nodes_df()
-    sx, sy = [], []
-    for a, b in layout.graph.edges:
-        ia, ib = layout.index[a], layout.index[b]
-        sx += [layout.xy[ia, 0], layout.xy[ib, 0], None]
-        sy += [layout.xy[ia, 1], layout.xy[ib, 1], None]
-    fig = go.Figure([go.Scatter(x=sx, y=sy, mode="lines", line=dict(color="#bbb", width=1), hoverinfo="skip"),
-                     go.Scatter(x=nd.x, y=nd.y, mode="markers+text", text=[n if z not in ("storage", "walking", "crossaisle") else "" for n, z in zip(nd.name, nd.zone)],
-                                textposition="top center", marker=dict(size=6, color=["#257de0" if z == "storage" else "#9aa0a6" if z in ("walking", "crossaisle") else "#e8710a" for z in nd.zone]),
-                                hovertext=nd.name)])
-    fig.update_layout(height=560, showlegend=False, yaxis=dict(autorange="reversed", scaleanchor="x"), margin=dict(l=0, r=0, t=10, b=0))
-    c = st.columns(4)
-    c[0].metric("Storage slots", f"{layout.n_slots:,}")
-    c[1].metric("Volume", f"{layout.slot_vol.sum()/1000:,.0f} m³")
-    c[2].metric("Distance inbound → packing", f"{layout.dist(layout.IN, layout.PACK):.0f} m")
-    c[3].metric("Mean distance packing → slot", f"{layout.D[layout.PACK, layout.slot_node].mean():.0f} m")
-    st.plotly_chart(fig, width="stretch")
-    st.caption("Change aisles/positions in the Parameters tab (Layout section); the simulation then runs on this layout.")
-
-with tab_exp:
-    from warehousesim.experiments.plan import (build_runs, execute, read_plan, results_xlsx, summarize_runs,
-                                               template_files)
-    st.caption("Upload an experiment plan (Excel, CSV or TXT): one row = one run, one column = one parameter "
-               "(e.g. strategies.putaway, staffing, layout.aisles). All runs are executed one after another. "
-               "Columns: run, replications, seeds, base, staffing and any parameter path from baseline.yaml.")
-    csv_t, xlsx_t = template_files()
-    c = st.columns(2)
-    c[0].download_button("Template (CSV)", csv_t, "experiment_plan.csv")
-    c[1].download_button("Template (Excel, with help)", xlsx_t, "experiment_plan.xlsx")
-    use_params = st.checkbox("Use the settings from the Parameters tab as base (otherwise the file defaults)", True)
-    up = st.file_uploader("Experiment plan", type=["csv", "txt", "xlsx"])
-    if up is not None:
-        try:
-            plan = read_plan(up, up.name)
-            runs, errs = build_runs(plan, sc if use_params else base)
-        except Exception as e:
-            plan, runs, errs = None, [], [f"File cannot be read: {e}"]
-        if plan is not None:
-            st.dataframe(plan, width="stretch")
-        if errs:
-            st.error("Invalid plan:\n\n" + "\n".join(f"- {x}" for x in errs))
-        elif runs:
-            n_sim = sum(len(r.seeds) for r in runs)
-            st.info(f"{len(runs)} runs, {n_sim} simulations.")
-            if st.button("Start experiments"):
-                bar = st.progress(0.0, "starting …")
-                df_ = execute(runs, progress=lambda f, m: bar.progress(min(f, 1.0), m))
-                summ_ = summarize_runs(df_, runs)
-                st.session_state["exp"] = dict(plan=plan, df=df_, summ=summ_)
-    exp = st.session_state.get("exp")
-    if exp:
-        st.subheader("Results")
-        st.dataframe(exp["summ"].round(3), width="stretch")
-        metrics = [m for m in ["on_time_rate", "lead_time_h_mean", "lead_time_h_p95", "walked_km_total",
-                               "walked_km_picker", "walked_km_driver", "putaway_wait_min_mean",
-                               "aisle_wait_h_total", "util_picker", "util_driver", "util_packer"] if m in exp["summ"]]
-        m = st.selectbox("Metric", metrics, key="exp_metric")
-        err = exp["summ"][m + "_ci"] if m + "_ci" in exp["summ"] and exp["summ"][m + "_ci"].notna().any() else None
-        st.plotly_chart(px.bar(exp["summ"], x="run", y=m, error_y=err, title=m + (" (mean ± 95 % CI)" if err is not None else "")),
+        from warehousesim.ui import initial_stock as init_ui
+        init_ui.report(st, ev, run_layout)
+        c = st.columns(5)
+        c[0].metric("Orders shipped", f"{K['orders_shipped']:,}", f"of {K['orders_arrived']:,}")
+        c[1].metric("On-time rate", f"{K['on_time_rate']:.1%}")
+        c[2].metric("Mean lead time", f"{K['lead_time_h_mean']:.1f} h", f"P95 {K['lead_time_h_p95']:.1f} h")
+        c[3].metric("Distance walked", f"{K['walked_km_total']:.0f} km")
+        c[4].metric("Short lines", K["lines_short"])
+        wt = worker_table(ev, horizon)
+        hd = ev[ev.event == "handling"]
+        lines_total = int((ev.event == "picked").sum())
+        st.subheader("Handling at the shelf (unpack / repack)")
+        if len(hd):
+            by = hd.groupby("info").duration.agg(lines="size", mean_s="mean", sd_s="std", total_h=lambda x: x.sum() / 3600)
+            by["share of pick lines"] = by.lines / max(1, lines_total)
+            pick_busy_h = float(wt[wt.role.isin(["picker", "walker"])].busy_h.sum()) or float("nan")
+            hc = st.columns([2, 2, 3])
+            hc[0].metric("Lines with handling", f"{len(hd):,}", f"{100 * len(hd) / max(1, lines_total):.0f} % of {lines_total:,}")
+            hc[1].metric("Handling time", f"{hd.duration.sum() / 3600:.0f} h",
+                         f"{100 * hd.duration.sum() / 3600 / pick_busy_h:.0f} % of picker work" if pick_busy_h == pick_busy_h else None)
+            hc[2].dataframe(by.round(2), width="stretch")
+            st.plotly_chart(px.histogram(hd, x="duration", color="info", nbins=60, barmode="overlay", opacity=0.7,
+                                         title="Duration per handled line (s)"), width="stretch")
+        else:
+            st.caption("No unpack / repack lines in this run (set the shares in 'Simulation run' → Workload).")
+        l, r = st.columns(2)
+        ot = order_table(ev).dropna(subset=["shipped"])
+        l.plotly_chart(px.histogram(ot, x="lead_h", nbins=48, title="Lead time per order (h)"),
+                       width="stretch")
+        r.plotly_chart(px.bar(wt.reset_index(), x="worker", y="utilization", color="role",
+                              title="Utilization (relative to shift time)"), width="stretch")
+        q = queue_series(ev)
+        st.plotly_chart(px.line(q.reset_index(), x="bin", y=list(q.columns),
+                                title="Open tasks (queues)").update_xaxes(title="Seconds"),
                         width="stretch")
-        with st.expander("Individual runs"):
-            st.dataframe(exp["df"].round(3), width="stretch")
+        c2 = st.columns(4)
+        c2[0].metric("Waiting time in aisles", f"{K['aisle_wait_h_total']:.1f} h")
+        c2[1].metric("Waiting time at pack stations", f"{K['pack_wait_h_total']:.1f} h")
+        c2[2].metric("Replenishment tasks", K["replenishments"])
+        c2[3].metric("Mean putaway waiting time", f"{K['putaway_wait_min_mean']/60:.1f} h")
+        st.dataframe(wt.round(3))
+
+with tab_anim:
+    from warehousesim.ui import live_server
+    jobs = st.session_state.setdefault("queue_jobs", [])             # [(name, scenario json)]
+    cur_sig = hash(sc.model_dump_json())
+    stale = bool(st.session_state.get("queue_is_baseline")) and st.session_state.get("baseline_sig") != cur_sig
+    if (st.session_state.get("live_queue") is None or stale) and not jobs:       # nothing queued: a baseline preview to look at
+        qb = live_server.start_queue([("Baseline (preview, not saved)", sc.model_copy(deep=True))], speed=600.0, paused=True, save=False)
+        st.session_state.update(live_queue=qb, queue_is_baseline=True, baseline_sig=cur_sig,
+                                live_page=qb.page(layout, sc.workload.days * DAY))
+    queue = st.session_state.get("live_queue")
+    is_base = bool(st.session_state.get("queue_is_baseline"))
+    running = queue is not None and not queue.finished and not is_base
+    st.caption("Watch the simulation while it is computed. Collect one or more runs in the queue (see the bottom of the "
+               "'Simulation run' tab, or an experiment plan file); they run one after another, each one is saved to "
+               "'runs/' when it is finished and can then be opened in the KPIs tab. Change the speed or "
+               "pause in the player at any moment (1× = real time, up to 10 000×).")
+    if is_base:
+        bc = st.columns([5, 1])
+        bc[0].info("Baseline preview with the current settings (not saved; it restarts by itself when you change a setting). "
+                   "As soon as you start a queue of your own it is replaced.")
+        if bc[1].button("Restart baseline", help="Start the preview again with the current settings."):
+            live_server.stop()
+            st.session_state.pop("live_queue", None)
+            st.rerun()
+    with st.expander("Queue of runs", expanded=not running):
+        st.caption("Runs are added at the bottom of the 'Simulation run' tab (strategy variants, or an experiment plan file).")
+        if st.button("Clear queue", disabled=running or not jobs):
+            jobs.clear()
+            st.rerun()
+        if jobs:
+            st.dataframe(pd.DataFrame({"#": range(1, len(jobs) + 1), "run": [j_[0] for j_ in jobs]}), hide_index=True, width="stretch")
+
+    speeds = {"1× (real time)": 1, "10×": 10, "60×": 60, "300×": 300, "600×": 600, "1000×": 1000, "3600×": 3600,
+              "10 000×": 10000, "maximum (no pacing)": 1e9}
+    qc = st.columns([2, 1, 1, 3])
+    spd = speeds[qc[0].selectbox("Start speed of each run", list(speeds), index=4, disabled=running,
+                                 help="Can be changed in the player while it runs.")]
+    if qc[1].button("Start queue", type="primary", disabled=running or not jobs):
+        live_server.stop()
+        qobj = live_server.start_queue([(n_, Scenario.model_validate_json(j_)) for n_, j_ in jobs], speed=spd)
+        st.session_state["live_queue"], st.session_state["queue_is_baseline"] = qobj, False
+        st.session_state["live_page"] = qobj.page(layout, sc.workload.days * DAY)
+        st.rerun()
+    if qc[2].button("Stop queue", disabled=not running):
+        live_server.stop()
+        st.rerun()
+    qc[3].caption(f"{len(jobs)} run(s) in the queue" if jobs else "The queue is empty.")
+
+    @st.fragment(run_every=3)
+    def _queue_status():
+        q_ = st.session_state.get("live_queue")
+        if q_ is None or st.session_state.get("queue_is_baseline"):
+            return
+        df_ = pd.DataFrame(q_.status()).rename(columns={"n": "#", "run_id": "saved as"})
+        st.dataframe(df_[["#", "name", "status", "saved as"]], hide_index=True, width="stretch")
+        if q_.finished:
+            st.success("The queue is finished. Open the results under 'Result shown in KPIs' at the top "
+                       "of this tab (reload the page part by clicking anywhere in the app).")
+    _queue_status()
+
+    if queue is not None and st.session_state.get("live_page"):
+        st.iframe(st.session_state["live_page"], height=720)
+    else:
+        st.iframe(_idle_page(sc.model_dump_json(), _plan_stamp()), height=720)
+
+with k_cmp:
+    if not saved:
+        st.info("No saved runs yet.")
+    else:
+        from warehousesim.analysis.compare import paired_vs_first, summarize
+        st.caption("Compare saved runs. Runs whose names differ only by a seed suffix (' (seed 2)') count as repetitions of "
+                   "one variant: you get mean ± 95 % interval per variant and the paired difference to the first variant.")
+        if len(chosen) < 2:
+            st.info("Select at least two runs at the top of the KPIs tab.")
+        else:
+            raw = run_store.compare_table(list(reversed(chosen)))        # oldest first = order of the queue
+            metrics = [m for m in ("on_time_rate", "lead_time_h_mean", "lead_time_h_p95", "walked_km_total",
+                                   "aisle_wait_h_total", "putaway_wait_min_mean", "util_picker", "util_driver", "util_packer")
+                       if m in raw and raw[m].notna().any()]
+            n_seen = int(raw.groupby("variant").seed.nunique().max())
+            summ = summarize(raw, metrics)
+            st.dataframe(summ.round(3), width="stretch", hide_index=True)
+            st.download_button("Download table (CSV)", summ.to_csv(index=False).encode("utf-8"), "run_comparison.csv")
+            m_sel = st.selectbox("Metric", metrics, index=metrics.index("walked_km_total") if "walked_km_total" in metrics else 0, key="cmp_metric")
+            g = summ[["variant", m_sel, m_sel + " ±95%"]].rename(columns={m_sel + " ±95%": "ci"})
+            st.plotly_chart(px.bar(g, x="variant", y=m_sel, error_y="ci" if n_seen > 1 else None,
+                                   title=m_sel + (" (mean ± 95 % CI)" if n_seen > 1 else "")), width="stretch")
+            if n_seen > 1 and raw.variant.nunique() > 1:
+                prec = st.slider("Wanted precision of the difference (half-width of the 95 % CI, % of the difference)", 5, 50, 10, 5)
+                st.subheader(f"Difference to the first variant ({raw.variant.iloc[0]}), paired by seed")
+                st.dataframe(paired_vs_first(raw, m_sel, prec / 100.0).round(3), width="stretch", hide_index=True)
+                st.caption("'clear' = the 95 % interval of the difference does not contain 0. 'Seeds needed' = repetitions "
+                           "per variant for the wanted precision (estimate from the spread so far).")
+            elif raw.variant.nunique() > 1:
+                st.info("One run per variant is only an indication. Run several repetitions (seeds) for intervals and the paired comparison.")
+
+if ev is not None:
+    from warehousesim.ui import inspect as ins
+    with k_ord:
+        shipped = ev[ev.event == "shipped"].order_id.dropna().unique()
+        if len(shipped):
+            oid = st.selectbox("Order", list(shipped[:2000]), index=min(10, len(shipped) - 1))
+            l, r = st.columns([3, 2])
+            l.dataframe(ins.order_events(ev, oid), width="stretch", hide_index=True)
+            steps = ins.order_steps(ev, oid)
+            r.plotly_chart(px.bar(steps, x="Hours", y="Stage", orientation="h", title="Where the time goes"), width="stretch")
+        else:
+            st.info("No shipped orders in this run.")
+    with k_wrk:
+        wid = sorted(ev[ev.event == "worker_defined"].worker)
         c = st.columns(2)
-        c[0].download_button("Results (Excel)", results_xlsx(exp["plan"], exp["summ"], exp["df"]), "results.xlsx")
-        c[1].download_button("Summary (CSV)", exp["summ"].to_csv(index=False), "summary.csv")
+        w_sel = c[0].selectbox("Worker", wid)
+        d_sel = c[1].number_input("Day ", 0, days, min(1, days))
+        fig = ins.worker_gantt(ev, w_sel, int(d_sel))
+        if fig:
+            st.plotly_chart(fig, width="stretch")
+        else:
+            st.info("No tasks on this day.")
+    with k_bot:
+        l, r = st.columns(2)
+        l.plotly_chart(px.bar(ins.aisle_wait_by_aisle(ev, run_layout), title="Waiting time at aisle entry (h)"), width="stretch")
+        r.plotly_chart(ins.pick_heatmap(ev, run_layout), width="stretch")
+else:
+    for t_ in (k_ord, k_wrk, k_bot):
+        t_.info("No saved run to show yet.")

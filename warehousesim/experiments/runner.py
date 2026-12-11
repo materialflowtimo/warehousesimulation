@@ -11,8 +11,8 @@ from functools import lru_cache
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 
+from ..analysis.compare import half_width
 from ..analysis.kpis import kpis
 from ..api import run
 from ..data.synthetic import generate
@@ -65,6 +65,7 @@ def _one(args):
     sc_json, seed, label = args
     sc = Scenario.model_validate_json(sc_json)
     sc.seed = seed
+    sc.log_steps = False                                  # step events are only for the animation, not for the KPIs
     wl = _workload(sc.workload.model_dump_json(), seed)
     ev, wh = run(sc, wl, _layout(sc.layout.model_dump_json()))
     return {**label, "seed": seed, **kpis(ev, wh.t_end)}
@@ -101,8 +102,7 @@ def summarize(df: pd.DataFrame, keys: list[str], metrics=DEFAULT_METRICS, conf=0
                 continue
             x = g[m].dropna().to_numpy(float)
             row[m] = x.mean() if len(x) else np.nan
-            row[m + "_ci"] = (stats.t.ppf((1 + conf) / 2, len(x) - 1) * x.std(ddof=1) / np.sqrt(len(x))
-                              if len(x) > 1 else np.nan)
+            row[m + "_ci"] = half_width(x, conf)
         out.append(row)
     return pd.DataFrame(out)
 
@@ -116,7 +116,7 @@ def paired_diff(df: pd.DataFrame, keys: list[str], baseline: tuple, metric: str,
     rows = []
     for k, g in df.groupby("_k", sort=False):
         d = (g.set_index("seed")[metric] - b).dropna().to_numpy(float)
-        hw = stats.t.ppf((1 + conf) / 2, len(d) - 1) * d.std(ddof=1) / np.sqrt(len(d)) if len(d) > 1 else np.nan
+        hw = half_width(d, conf)
         rows.append(dict(variant=k, mean_diff=d.mean() if len(d) else np.nan, ci=hw,
                          significant=bool(len(d) > 1 and abs(d.mean()) > hw)))
     return pd.DataFrame(rows)

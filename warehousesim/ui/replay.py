@@ -17,6 +17,11 @@ class Replay:
             self.moves[w] = (g.ts.to_numpy(), g.duration.to_numpy(float),
                              g.node.map(idx).to_numpy(), g.node_to.map(idx).to_numpy())
         self.workers = sorted(ev[ev.event == "worker_defined"].worker)
+        self.steps: dict[str, tuple] = {}                     # handling steps (what the worker does at the shelf)
+        hs = ev[ev.event == "handling_step"]
+        for w, g in hs.groupby("worker"):
+            self.steps[w] = (g.ts.to_numpy(float), g.duration.to_numpy(float), g["info"].to_numpy(),
+                             g.sku.to_numpy(), g.qty.fillna(0).to_numpy(float))
         self.home = {w: layout.PACK for w in self.workers}
         ts = ev[ev.event == "task_start"]
         te = ev[ev.event == "task_end"]
@@ -48,6 +53,14 @@ class Replay:
                     sku_group.ts.to_numpy(float), cum
                 )
         self.inventory_events = inventory_events
+        # fill volume per slot (= per compartment in compartment mode)
+        self.slot_fill_ev = {}
+        if "volume" in slot_events:
+            sv = slot_events.dropna(subset=["volume"])
+            sv = sv.assign(delta=np.where(sv.event.isin(["picked", "replen_out"]), -1.0, 1.0)
+                           * sv.volume.astype(float))
+            self.slot_fill_ev = {int(sl): (g.ts.to_numpy(float), g.delta.cumsum().to_numpy())
+                                 for sl, g in sv.groupby("slot")}
 
     def positions(self, t: float) -> pd.DataFrame:
         rows = []
@@ -56,8 +69,27 @@ class Replay:
             s, e, kind = self.tasks[w]
             i = np.searchsorted(s, t, side="right") - 1
             busy = i >= 0 and (i >= len(e) or e[i] > t)
-            rows.append((w, x, y, kind[i] if busy else "idle"))
-        return pd.DataFrame(rows, columns=["worker", "x", "y", "state"])
+            state = kind[i] if busy else "idle"
+            rows.append((w, x, y, state, self.activity(w, t, state)))
+        return pd.DataFrame(rows, columns=["worker", "x", "y", "state", "activity"])
+
+    def activity(self, w: str, t: float, state: str) -> str:
+        """What the worker does right now (hover text): handling step with seconds, walking, or the task type."""
+        if w in self.steps:
+            ts, dur, info, sku, qty = self.steps[w]
+            i = np.searchsorted(ts, t, side="right") - 1
+            if i >= 0 and t < ts[i] + dur[i]:
+                kind, name, nr = str(info[i]).split("|")
+                return (f"{w}: {kind} – {name}<br>step {nr}, {dur[i]:.0f} s (still {ts[i] + dur[i] - t:.0f} s)"
+                        f"<br>{sku[i]} × {qty[i]:.0f}")
+        if state == "idle":
+            return f"{w}: idle"
+        if w in self.moves:
+            mt, md, ma, mb = self.moves[w]
+            i = np.searchsorted(mt, t, side="right") - 1
+            if i >= 0 and t < mt[i] + md[i]:
+                return f"{w}: {state} – walking to {self.lay.names[int(mb[i])]}"
+        return f"{w}: {state} – at the shelf / working"
 
     def _pos(self, w, t):
         lay = self.lay
@@ -89,12 +121,23 @@ class Replay:
                 result[sku] = quantity
         return result
 
+    def slot_filled_volume(self, slot: int, t: float) -> float:
+        times, cum = self.slot_fill_ev.get(int(slot), (None, None))
+        if times is None:
+            return 0.0
+        i = np.searchsorted(times, t, side="right") - 1
+        return float(max(0.0, cum[i])) if i >= 0 else 0.0
+
     def shelf_sublocation_states(self, t: float, count: int | None = None) -> list[dict]:
         storage_names = [name for name, meta in self.lay.meta.items() if meta["zone"] == "storage"]
+        if not hasattr(self, "_node_slots"):
+            self._node_slots = {}
+            for slot, slot_node in enumerate(self.lay.slot_node):
+                self._node_slots.setdefault(int(slot_node), []).append(slot)
         states = []
         for name in storage_names:
             node = self.lay.index[name]
-            slots = [slot for slot, slot_node in enumerate(self.lay.slot_node) if slot_node == node]
+            slots = self._node_slots.get(node, [])
             resolved = self.lay.resolved_sublocations(name) if hasattr(self.lay, "resolved_sublocations") else None
             location_count = len(resolved) if resolved else 1
             if hasattr(self.lay, "slot_sublocation_names"):
@@ -112,6 +155,8 @@ class Replay:
                 for slot in sublocation_slots:
                     for sku, quantity in self.slot_inventory(int(slot), t).items():
                         article_quantities[sku] = article_quantities.get(sku, 0) + quantity
+                capacity = float(sum(self.lay.slot_vol[int(sl)] for sl in sublocation_slots))
+                filled = sum(self.slot_filled_volume(int(sl), t) for sl in sublocation_slots)
                 primary_sku = max(article_quantities, key=article_quantities.get) if article_quantities else None
                 article_count = article_quantities.get(primary_sku, 0) if primary_sku else 0
                 article_quantities = {primary_sku: article_count} if primary_sku else {}
@@ -122,6 +167,9 @@ class Replay:
                     "article_ids": sorted(article_quantities),
                     "article_count": article_count,
                     "empty": article_count == 0,
+                    "fill": min(1.0, filled / capacity) if capacity > 0 else 0.0,
+                    "category": resolved[sublocation_index - 1]["category"] if resolved else "standard",
+                    "category_name": resolved[sublocation_index - 1]["name"] if resolved else "Standard",
                 })
         return states
 

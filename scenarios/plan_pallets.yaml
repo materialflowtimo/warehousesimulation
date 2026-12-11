@@ -1,0 +1,25 @@
+# Gebäudeplan + Palettenregal: Reihen A13…A20 (je 22 Felder x 5 Ebenen = 880 Palettenplätze, 4 Gänge) LINKS der Regalspalten,
+# eigene Wegachsen W7-W10, ein Stapler an der Station FK oben (die Walker nutzen ihn). Wareneingang entscheidet je Lieferung
+# Shelf oder Regal (strategies.storage), Picker nehmen einzelne Kartons aus dem Regal, Wareneingangs-Walker bringen Paletten
+# ins Regal und füllen das Shelf nach (strategies.replenishment). Siehe docs/pallet-rack.md.
+extends: plan.yaml
+name: plan_pallets
+forklifts: 1
+docks: 1                  # ein Tor
+inbound:
+  trucks: true            # Wareneingang per LKW (Dummy: die Lieferungen werden auf 3 LKW je Liefertag verteilt)
+  source: deliveries      # oder: list (inbound.truck_list) | file (scenarios/trucks_dummy.csv)
+  trucks_per_day: 3
+  hours: [7, 10, 13]
+  buffer_pallets: 30      # so viele Paletten passen in den Inbound-Bereich
+forklift_speed: 2.5
+pick_from_rack: true
+initial_stock: random
+initial_fill: 0.5
+layout:
+  pallet_rows: 8
+  pallet_positions: 22
+  pallet_levels: 5
+strategies:
+  storage: fixed_place    # Festplatz zuerst: Artikel mit festem Platz -> depalettieren und dorthin, Platz voll -> Palettenlager; ohne festen Platz -> direkt ins Palettenlager
+  replenishment: min_fill # Shelf-Nachschub aus dem Regal, sobald weniger als 25 % eines Fachs übrig sind

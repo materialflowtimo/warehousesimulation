@@ -51,7 +51,7 @@ def worker_gantt(ev: pd.DataFrame, worker: str, day: int):
                       color_discrete_map={"pick": "#257de0", "putaway": "#f47230", "pack": "#008a17",
                                           "return_check": "#6a4ce2", "replenish": "#f2a600",
                                           "pick_forklift": "#d93025", "pick_team": "#9334e6", "assist": "#c58af9",
-                                          "depalletize": "#12b5cb", "putaway_shelf": "#f29900",
+                                          "depalletize": "#12b5cb", "unload": "#0b8043", "putaway_shelf": "#f29900",
                                           "deliver": "#a52714"})
     fig.update_yaxes(title="", visible=False)
     fig.update_layout(height=200, margin=dict(l=0, r=0, t=10, b=0))

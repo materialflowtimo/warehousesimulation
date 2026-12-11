@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 REGISTRY: dict[str, dict[str, type]] = {
-    "putaway": {}, "dispatching": {}, "release": {}, "routing": {}, "replenishment": {},
+    "putaway": {}, "dispatching": {}, "release": {}, "routing": {}, "replenishment": {}, "storage": {},
 }
 
 
@@ -48,8 +48,22 @@ class ReleaseScheduler:
 
 
 class ReplenishmentPolicy:
+    on_pick = True       # check after every pick of the article (False: only by the periodic scan)
+    interval_min = 0.0   # > 0: additionally scan all articles with reserve stock every x minutes
+
     def quantity(self, sim, sku) -> int:   # units to move reserve -> forward now (0 = nothing)
         raise NotImplementedError
+
+
+class StoragePolicy:
+    """Pallet-rack warehouse: does a delivered article go to the Shelf (depalletized, small compartments) or
+    stay on its pallet and go to the pallet rack?"""
+    def choose(self, sim, sku: str, qty: int, volume: float, seeding: bool = False) -> str:   # "shelf" | "rack"
+        raise NotImplementedError
+
+    def split(self, sim, sku: str, qty: int, volume: float) -> tuple[int, int]:
+        """(units depalletized to the Shelf, units that stay on the pallet for the rack); default: all or nothing."""
+        return (qty, 0) if self.choose(sim, sku, qty, volume) == "shelf" else (0, qty)
 
 
 class PickRouting:

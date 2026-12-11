@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..api import run
-from ..scenarios import Scenario, Times
+from ..scenarios import Scenario
 from .synthetic import DAY, SyntheticConfig, Workload
 
 KIND_FIELDS = {

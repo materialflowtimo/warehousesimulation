@@ -82,6 +82,8 @@ class LayoutConfig(BaseModel):
     racking_slots_per_node: int | None = None
     shelf_slots_per_bay: dict[str, int] = {"S": 14, "M": 10}    # Shelf slots (small, manual) per bay
     shelf_slots_per_node: dict[str, int] | None = None
+    compartment_slots: bool = False  # shelf nodes get one storage slot (= one SKU) per compartment (Fach) of their
+                                     # node type (JSON: location_categories / location_category_assignments)
     shelf_sublocations_per_node: int = 2
     shelf_sublocation_dims_cm: list[tuple[float, float, float]] = [(100.0, 60.0, 66.0),
                                                                     (100.0, 60.0, 66.0)]
@@ -98,6 +100,13 @@ class LayoutConfig(BaseModel):
     oversize_volume: float = 24000.0  # litres per floor place
     oversize_dims: tuple[float, float, float] = (400, 200, 300)
     prod_distance: float = 150.0     # m from the Gitterbox staging to the production hand-over point
+    pallet_rows: int = 0             # pallet-rack rows (0..8): A13, A14, ... left of the shelf columns; two rows share one walking aisle
+    pallet_positions: int = 22       # rack bays per pallet row
+    pallet_levels: int = 5           # pallet places on top of each other per bay (level 1 = floor)
+    pallet_dims_cm: tuple[float, float, float] = (120.0, 80.0, 150.0)   # usable size of one pallet place (Euro pallet + load)
+    pallet_axis_gap_px: float = 72.0   # plan: distance of the pallet axis to the leftmost shelf column [pixels]
+    pallet_aisle_gap_px: float = 20.0  # plan: extra space between two pallet aisles (on top of the two rows) [pixels]
+    pallet_bay_px: float = 28.0        # plan: distance of a pallet row to its axis [pixels]
 
 
 PLAN_GAP_POSITIONS = (6, 14)     # 0-based rows without bays in the inner shelf columns of the building plan
@@ -112,6 +121,7 @@ class Layout:
         plan = cfg.building_plan
         walk_n = cfg.aisles // 2 if plan else cfg.aisles
         self.walk_aisles = walk_n
+        pal_n = min(8, max(0, cfg.pallet_rows))
         if walk_n - cfg.racking_aisles - cfg.hazmat_aisles < 1:
             raise ValueError("layout needs at least one non-hazmat shelf aisle: "
                              "walking aisles > racking_aisles + hazmat_aisles")
@@ -254,6 +264,64 @@ class Layout:
             if w is not None:
                 g[a][b]["w"] = w
 
+        # ---- pallet-rack area: own walking axis left of the shelf columns (rows A13 / A14), forklift station at the top
+        self.pallet_px: dict[str, tuple[float, float]] = {}
+        self.pallet_rows_n = pal_n
+        if pal_n:
+            n_ax = (pal_n + 1) // 2                           # every pallet aisle serves two rows (right / left of its axis)
+            self.walk_aisles = walk_n + n_ax
+            mpp = float(lm.get("plan_metres_per_pixel", DEFAULT_PLAN_METRES_PER_PIXEL))
+            y_first = walking_locations.get("W1_1")
+            y_last = walking_locations.get(f"W1_{cfg.positions}")
+            use_px = bool(plan and shelf_locations and y_first and y_last)
+            npp = cfg.pallet_positions
+            px: dict[str, tuple[float, float]] = {}
+            x_axis0 = (min(v[0] for v in shelf_locations.values()) - cfg.pallet_axis_gap_px) if use_px else 0.0
+            pitch = 2 * cfg.pallet_bay_px + cfg.pallet_aisle_gap_px
+            for k in range(n_ax):
+                pa = walk_n + k
+                pal_axis = [(f"W{pa + 1}_{p + 1}", p) for p in range(npp)]
+                if use_px:
+                    x_axis = x_axis0 - k * pitch
+                    for nm_, p in pal_axis:
+                        px[nm_] = (x_axis, y_first[1] + (y_last[1] - y_first[1]) * (p / max(1, npp - 1)))
+                    px[f"FX{pa + 1}"] = (x_axis, walking_locations.get(f"FX{walk_n}", [0, y_first[1] + 16])[1])
+                    px[f"BX{pa + 1}"] = (x_axis, walking_locations.get(f"BX{walk_n}", [0, y_last[1] - 30])[1])
+                    if k == 0:
+                        px["FK"] = (x_axis, zone_locations.get("IN", [0, px[f"FX{pa + 1}"][1] + 56])[1])
+                    for side in (0, 1):
+                        if 2 * k + side < pal_n:
+                            for nm_, p in pal_axis:
+                                px[f"A{2 * walk_n + 2 * k + side + 1}_{p + 1}"] = (
+                                    x_axis + (1 if side == 0 else -1) * cfg.pallet_bay_px, px[nm_][1])
+                xa, ya = pa * asp, -4.0
+                add(f"FX{pa + 1}", xa, ya, "crossaisle", -1, -1)
+                add(f"BX{pa + 1}", xa, npp * ps + 3.0, "crossaisle", -1, -1)
+                for nm_, p in pal_axis:
+                    add(nm_, xa, p * ps, "walking", pa, p, "pallet")
+                    if p:
+                        edge(f"W{pa + 1}_{p}", nm_)
+                edge(f"FX{pa + 1}", f"W{pa + 1}_1")
+                edge(f"W{pa + 1}_{npp}", f"BX{pa + 1}")
+                if k == 0:
+                    add("FK", xa, -16.0, "forklift")                # the forklift stands here (top of the hall)
+                    edge("FK", f"FX{pa + 1}")
+                for other in (f"FX{pa}", f"BX{pa}"):               # connect to the neighbouring aisle (shelf area for k == 0)
+                    if other in meta:
+                        edge(other, f"{other[:2]}{pa + 1}")
+                for side in (0, 1):
+                    if 2 * k + side < pal_n:
+                        for _, p in pal_axis:
+                            bay_spec[f"A{2 * walk_n + 2 * k + side + 1}_{p + 1}"] = (pa, p, 2 * walk_n + 2 * k + side, side)
+            self.pallet_px = px
+            if use_px:                                           # distances from the plan (metres per pixel)
+                for a_, b_ in list(g.edges):
+                    if a_ in px or b_ in px:
+                        pa_ = px.get(a_) or tuple(walking_locations.get(a_) or zone_locations.get(a_) or ())
+                        pb_ = px.get(b_) or tuple(walking_locations.get(b_) or zone_locations.get(b_) or ())
+                        if len(pa_) == 2 and len(pb_) == 2:
+                            g[a_][b_]["w"] = math.hypot(pa_[0] - pb_[0], pa_[1] - pb_[1]) * mpp
+
         # ---- walkway distances, then the bay grid hangs off it as leaves
         walk = list(g.nodes)
         wi = {nm: i for i, nm in enumerate(walk)}
@@ -266,14 +334,15 @@ class Layout:
         for nm, (a, p, col, side) in bay_spec.items():
             if nm in deleted:
                 continue
-            acc_nodes = [f"W{a + 1}_{q + 1}" for q in range(max(0, p - cfg.access_span),
-                                                             min(cfg.positions, p + cfg.access_span + 1))]
+            n_rows = cfg.pallet_positions if a >= walk_n else cfg.positions
+            span = 0 if a >= walk_n else cfg.access_span
+            acc_nodes = [f"W{a + 1}_{q + 1}" for q in range(max(0, p - span), min(n_rows, p + span + 1))]
             acc_nodes = [n for n in acc_nodes if n in meta]
             if not acc_nodes:                       # every access node deleted -> the bay is unreachable
                 continue
             x0 = meta[f"W{a + 1}_{p + 1}"]["x"] if f"W{a + 1}_{p + 1}" in meta else a * asp
             add(nm, x0 + (1 if side else -1) * cfg.bay_offset, p * ps, "storage", a, p,
-                "racking" if a < cfg.racking_aisles else "shelf", column=col)
+                "pallet" if a >= walk_n else "racking" if a < cfg.racking_aisles else "shelf", column=col)
             acc = []
             for n in acc_nodes:
                 w = plan_w(nm, n)
@@ -302,8 +371,8 @@ class Layout:
         # ---- floor-plan (pixel) coordinates for drawing
         self.visual_xy = self.xy.copy()
         self.storage_visual_xy = self.xy.copy()
-        expected_shelves = {nm for nm, m in meta.items() if m["zone"] == "storage"}
-        expected_walkers = {nm for nm, m in meta.items() if m["zone"] in WALK_ZONES}
+        expected_shelves = {nm for nm, m in meta.items() if m["zone"] == "storage" and nm not in self.pallet_px}
+        expected_walkers = {nm for nm, m in meta.items() if m["zone"] in WALK_ZONES and nm not in self.pallet_px}
         self.plan_location_map_loaded = bool(plan and expected_shelves <= shelf_locations.keys()
                                              and expected_walkers <= walking_locations.keys())
         if plan and self.plan_location_map_loaded:
@@ -315,20 +384,83 @@ class Layout:
                     self.visual_xy[i] = tuple(map(float, src[nm]))
                     if m["zone"] == "storage":
                         self.storage_visual_xy[i] = self.visual_xy[i]
+            for nm, pt in self.pallet_px.items():            # pallet area: generated plan coordinates
+                if nm in self.index:
+                    self.visual_xy[self.index[nm]] = pt
+                    if meta[nm]["zone"] == "storage":
+                        self.storage_visual_xy[self.index[nm]] = pt
             if "RET" in self.index:                          # oversize places: a row right of the returns dock
                 rx, ry = self.visual_xy[self.index["RET"]]
                 for k in range(cfg.oversize_nodes):
                     self.visual_xy[self.index[f"OV{k + 1}"]] = (rx + 40.0 * (k + 1), ry)
 
+        # ---- sublocations (categories from the JSON)
+        self.sublocation_categories = lm.get("sublocation_categories", {})
+        self.location_categories = lm.get("location_categories", {})
+        self.location_category_assignments = lm.get("location_category_assignments", {})
+        self.location_sublocation_overrides = lm.get("location_sublocation_overrides", {})
+        std = {"name": "Standard", "width_cm": 100.0, "length_cm": 60.0, "height_cm": 66.0}
+        if not self.sublocation_categories:
+            self.sublocation_categories = {"standard": dict(std)}
+        if "standard" not in self.location_categories:     # default type for nodes without assignment: ONE compartment
+            self.location_categories["standard"] = {"name": "Standard", "sublocations": [
+                {"category": next(iter(self.sublocation_categories)), "overrides": {}}]}
+
+        def dims_of(category_id, item):
+            c = self.sublocation_categories.get(category_id, std)
+            return {"category": category_id, "name": c.get("name", category_id),
+                    "width_cm": float(item.get("width_cm", c.get("width_cm", 100.0))),
+                    "length_cm": float(item.get("length_cm", c.get("length_cm", 60.0))),
+                    "height_cm": float(item.get("height_cm", c.get("height_cm", 66.0)))}
+
+        def resolved_sublocations(name: str) -> list[dict]:
+            if meta.get(name, {}).get("area") == "pallet":              # one rack bay = pallet places on top of each other
+                w_, l_, h_ = cfg.pallet_dims_cm
+                return [{"category": "pallet", "name": f"Pallet level {k}", "width_cm": w_, "length_cm": l_, "height_cm": h_}
+                        for k in range(1, cfg.pallet_levels + 1)]
+            override = self.location_sublocation_overrides.get(name)
+            if isinstance(override, list):
+                return [dims_of(i.get("category", "standard"), i) for i in override]
+            lc = self.location_categories.get(self.location_category_assignments.get(name, "standard"),
+                                              self.location_categories["standard"])
+            out = []
+            for item in lc.get("sublocations", []):
+                if isinstance(item, str):
+                    item = {"category": item, "overrides": {}}
+                out.append(dims_of(item.get("category", "standard"), item.get("overrides", {})))
+            return out or [dict(std, category="standard")]
+
+        self.resolved_sublocations = resolved_sublocations
+
         # ---- storage slots hang off the bay (or oversize) nodes
         node_i, vol, typ, dims, area = [], [], [], [], []
+        compartment_of: dict[int, tuple[str, int]] = {}
+        level_of: dict[int, int] = {}
         racking_slots = (cfg.racking_slots_per_node if cfg.racking_slots_per_node is not None
                          else cfg.racking_slots_per_bay)
         shelf_slots = (cfg.shelf_slots_per_node if cfg.shelf_slots_per_node is not None
                        else cfg.shelf_slots_per_bay)
         for nm in self.names:
             m = meta[nm]
-            if m["zone"] == "storage":
+            if m["zone"] == "storage" and cfg.compartment_slots and m["area"] == "shelf":
+                for k, sub in enumerate(resolved_sublocations(nm), start=1):   # one slot per compartment
+                    w, l, h = sub["width_cm"], sub["length_cm"], sub["height_cm"]
+                    compartment_of[len(node_i)] = (nm, k)
+                    node_i.append(self.index[nm])
+                    vol.append(w * l * h / 1000.0)
+                    typ.append(sub["category"])
+                    dims.append(sorted((w, l, h), reverse=True))
+                    area.append("shelf")
+            elif m["zone"] == "storage" and m["area"] == "pallet":
+                pd_ = sorted(cfg.pallet_dims_cm, reverse=True)
+                for k in range(1, cfg.pallet_levels + 1):              # one pallet place per level
+                    level_of[len(node_i)] = k
+                    node_i.append(self.index[nm])
+                    vol.append(float(np.prod(cfg.pallet_dims_cm)) / 1000.0)
+                    typ.append("P")
+                    dims.append(pd_)
+                    area.append("pallet")
+            elif m["zone"] == "storage":
                 spec = {"R": racking_slots} if m["area"] == "racking" else shelf_slots
                 for t, cnt in spec.items():
                     node_i += [self.index[nm]] * cnt
@@ -349,42 +481,12 @@ class Layout:
         self.slot_vol = np.array(vol, dtype=float)
         self.slot_type = np.array(typ)
         self.n_slots = len(vol)
-        self.slot_reserve = self.slot_area == "racking"       # racking = reserve, shelf = forward
-        self.slot_hazmat = (self.aisle_of[self.slot_node] >= walk_n - cfg.hazmat_aisles) & ~self.slot_oversize
+        self.slot_reserve = np.isin(self.slot_area, ("racking", "pallet"))   # racking / pallet rack = reserve, shelf = forward
+        self.slot_hazmat = ((self.aisle_of[self.slot_node] >= walk_n - cfg.hazmat_aisles) & ~self.slot_oversize
+                            & (self.slot_area != "pallet"))
+        self.slot_level = np.array([level_of.get(i, 0) for i in range(self.n_slots)], dtype=int)   # pallet level (1 = floor)
+        self.has_pallets = bool((self.slot_area == "pallet").any())
 
-        # ---- sublocations (categories from the JSON)
-        self.sublocation_categories = lm.get("sublocation_categories", {})
-        self.location_categories = lm.get("location_categories", {})
-        self.location_category_assignments = lm.get("location_category_assignments", {})
-        self.location_sublocation_overrides = lm.get("location_sublocation_overrides", {})
-        std = {"name": "Standard", "width_cm": 100.0, "length_cm": 60.0, "height_cm": 66.0}
-        if not self.sublocation_categories:
-            self.sublocation_categories = {"standard": dict(std)}
-        if not self.location_categories:
-            self.location_categories = {"standard": {"name": "Standard", "sublocations": [
-                {"category": "standard", "overrides": {}}, {"category": "standard", "overrides": {}}]}}
-
-        def dims_of(category_id, item):
-            c = self.sublocation_categories.get(category_id, std)
-            return {"category": category_id, "name": c.get("name", category_id),
-                    "width_cm": float(item.get("width_cm", c.get("width_cm", 100.0))),
-                    "length_cm": float(item.get("length_cm", c.get("length_cm", 60.0))),
-                    "height_cm": float(item.get("height_cm", c.get("height_cm", 66.0)))}
-
-        def resolved_sublocations(name: str) -> list[dict]:
-            override = self.location_sublocation_overrides.get(name)
-            if isinstance(override, list):
-                return [dims_of(i.get("category", "standard"), i) for i in override]
-            lc = self.location_categories.get(self.location_category_assignments.get(name, "standard"),
-                                              self.location_categories["standard"])
-            out = []
-            for item in lc.get("sublocations", []):
-                if isinstance(item, str):
-                    item = {"category": item, "overrides": {}}
-                out.append(dims_of(item.get("category", "standard"), item.get("overrides", {})))
-            return out or [dict(std, category="standard")]
-
-        self.resolved_sublocations = resolved_sublocations
         self.slot_sublocation_ids = np.full(self.n_slots, -1, dtype=int)
         self.slot_sublocation_names = {}
         for nm in self.names:
@@ -392,7 +494,16 @@ class Layout:
                 continue
             slots = np.flatnonzero(self.slot_node == self.index[nm])
             resolved = resolved_sublocations(nm)
-            if len(slots):
+            if meta[nm]["area"] == "pallet":
+                for sl in slots:
+                    self.slot_sublocation_ids[int(sl)] = level_of[int(sl)]
+                    self.slot_sublocation_names[int(sl)] = f"{nm}-{level_of[int(sl)]}"
+            elif compartment_of and any(int(sl) in compartment_of for sl in slots):
+                for sl in slots:
+                    node_name, k = compartment_of[int(sl)]
+                    self.slot_sublocation_ids[int(sl)] = k
+                    self.slot_sublocation_names[int(sl)] = f"{node_name}-{k}"
+            elif len(slots):
                 for k, grp in enumerate(np.array_split(slots, len(resolved)), start=1):
                     for slot in grp:
                         self.slot_sublocation_ids[int(slot)] = k
@@ -403,6 +514,7 @@ class Layout:
         self.IN, self.PACK = self.index["IN"], self.index["PACK"]
         self.GB, self.PROD = self.index["GB"], self.index["PROD"]
         self.OUT, self.RET = self.index["OUT"], self.index["RET"]
+        self.FK = self.index.get("FK")                       # forklift station (pallet area only)
 
     def dist(self, a: int, b: int) -> float:
         return float(self.D[a, b])

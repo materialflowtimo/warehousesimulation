@@ -25,11 +25,13 @@ Es gibt zwei Ebenen:
    layout: {oversize_nodes: 12}
    ```
    Tippfehler in Schlüsseln werden als Fehler gemeldet. Das Dashboard lädt die gewählte Datei beim Start.
-2. **Im Dashboard** – Regler in der Seitenleiste starten mit den Werten der Datei. Unter **„Erweitert (YAML)“**
-   kannst du jeden beliebigen Parameter überschreiben (nur die geänderten Schlüssel eintragen), die vollständige
-   aktuelle Konfiguration ansehen, herunterladen oder per **„Speichern“** als neue Szenario-Datei ablegen.
+2. **Im Dashboard** (Tab *Simulation run*) – die Abschnitte 1–9 (Workload, Personal, Strategien mit Flowchart, Wareneingang,
+   Picken, Packen, Layout und Palettenregal, Störungen, Anfangsbestand) starten mit den Werten der Datei. Unter
+   **„10 · Advanced“** kannst du jeden beliebigen Parameter überschreiben (nur die geänderten Schlüssel eintragen), die
+   vollständige aktuelle Konfiguration ansehen oder per **„Save“** als neue Szenario-Datei ablegen. Ganz oben fasst
+   ein Kasten zusammen, was gerade eingeschaltet ist.
 
-Reihenfolge: Datei → Regler → Erweitert-Überschreibungen.
+Reihenfolge: Datei → Regler → Advanced-Überschreibungen.
 
 ## Bereiche und Abläufe
 
@@ -37,7 +39,7 @@ Reihenfolge: Datei → Regler → Erweitert-Überschreibungen.
 |---|---|---|
 | **Racking** (große Regale, Palettenplätze) | Stapler + Fahrer | `putaway` (Palette), `pick_forklift`, `replenish` |
 | **Shelf** (kleine Plätze, manuell) | zu Fuß, Cart | `putaway_shelf`, `pick`, bei schweren Teilen `pick_team` (2 Personen + Trolley) |
-| Wareneingang (LKW) | Entladetore, Depal-Personal | Shelf-Artikel `depalletize` → Shelf; Racking-Artikel bleiben ungeöffnet auf der Palette → Racking |
+| Wareneingang (LKW) | Tor, Receiver + Stapler | `unload` (Palette für Palette in den Inbound-Bereich), dann `depalletize` → Shelf oder Palette bleibt ganz → Racking / Palettenregal (`docs/inbound-trucks.md`) |
 | Übergröße | Stapler | `pick_forklift` |
 | Auslagern **Kunde** | Packplätze | `pick` → `pack` → Versand zum Cut-off |
 | Auslagern **Produktion** | Gitterboxen + Stapler | Picks in Gitterbox gesammelt → `deliver` zur Produktion |
@@ -52,6 +54,9 @@ entspricht `assets/shelf_locations.json`. Ein Fach ist ein Blatt: man erreicht e
 inneren Spalten) nimmt Koordinaten und Streckenlängen aus `assets/shelf_locations.json` (inkl. `deleted_nodes`, `custom_nodes`,
 `graph_edges`, `graph_overrides` aus dem Kalibrier-Werkzeug im Dashboard). Hintergrund: `assets/warehouse_layout.png`, sonst die
 generische Skizze `assets/warehouse_layout_sketch.png/.pdf` (`python tools/make_layout_sketch.py`).
+
+**Palettenregal:** Reihen `A13`…`A20` (je zwei pro Gang, 2–8 Reihen) links der Regalspalten mit Stapler-Station `FK`, Shelf-oder-Regal-Strategien, Picken
+aus dem Regal und Nachschub durch den Wareneingang – siehe [docs/pallet-rack.md](docs/pallet-rack.md) und `scenarios/plan_pallets.yaml`.
 
 Wichtige Parameter: `layout.racking_aisles`, `heavy_kg`, `trolleys`, `gitterboxen`, `forward_cover_days`,
 `workload.racking_share`, `workload.production_share`, Zeiten unter `times.*`.

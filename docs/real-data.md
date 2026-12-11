@@ -8,7 +8,7 @@
 | `orders.csv` | order_id, created_at, promised_ship_at, sku, qty [, order_type = customer|production] (one row per order line) | yes (promised_ship_at optional, otherwise Cut-off rule) |
 | `receipts.csv` | delivery_id, arrived_at, sku, qty (one row per load unit) | yes |
 | `returns.csv` | return_id, received_at, sku, qty | yes |
-| `articles.csv` | sku, unit_volume_l [, hazmat, length_cm, width_cm, height_cm, oversize, weight_kg, racking] (without dimensions: cube; without flag: longest side >= 150 cm = oversize; without `weight_kg`: nothing heavy; `racking`=pallet stays unopened in the Racking) | yes |
+| `articles.csv` | sku, unit_volume_l [, hazmat, length_cm, width_cm, height_cm, oversize, weight_kg, racking, handling, putaway_mode, fixed_location] (`handling`: direct | unpack (out of the carton, label on) | repack (out of the carton, repack + relabel), default direct; `putaway_mode`: fixed | chaotic (default chaotic, or fixed if `fixed_location` is given); `fixed_location`: bay node such as `A5_3` or one compartment `A5_3-2`; without dimensions: cube; without flag: longest side >= 150 cm = oversize; without `weight_kg`: nothing heavy; `racking`=pallet stays unopened in the Racking) | yes |
 | `stock.csv` | sku, qty (initial stock) | no |
 | `shipments.csv` | order_id, shipped_at (observed shipping) | for validation |
 | `tasks.csv` | task_type (pick/pick_team/pick_forklift/putaway/putaway_shelf/depalletize/pack/deliver/return_check/replenish), worker, started_at, finished_at | for calibration |

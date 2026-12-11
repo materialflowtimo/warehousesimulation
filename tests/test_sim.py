@@ -4,13 +4,27 @@ import pytest
 
 from warehousesim.analysis.kpis import kpis, order_table
 from warehousesim.api import run
-from warehousesim.model.layout import (DEFAULT_PLAN_METRES_PER_PIXEL, PLAN_HEIGHT_PX,
-                                       Layout, LayoutConfig, interpolate_nodes, plan_edge_distance_m)
+from warehousesim.data.synthetic import generate
+from warehousesim.model.layout import (Layout, LayoutConfig)
 from warehousesim.model.inventory import Inventory
 from warehousesim.scenarios import Scenario
+from warehousesim.sim.engine import Warehouse
 from warehousesim.strategies import REGISTRY
 from warehousesim.ui.replay import Replay
 from warehousesim.ui.figures import warehouse_figure
+
+
+def clean_location_map(tmp_path) -> str:
+    """Copy of the node coordinates WITHOUT compartment/node-type settings (those are edited by the user in the UI)."""
+    import json
+    from pathlib import Path
+    d = json.loads((Path(__file__).resolve().parents[1] / "assets" / "shelf_locations.json").read_text("utf-8"))
+    for key in ("sublocation_categories", "location_categories", "location_category_assignments",
+                "location_sublocation_overrides"):
+        d.pop(key, None)
+    path = tmp_path / "clean_locations.json"
+    path.write_text(json.dumps(d), encoding="utf-8")
+    return str(path)
 
 
 def small(**kw) -> Scenario:
@@ -22,13 +36,14 @@ def small(**kw) -> Scenario:
     return sc
 
 
-def test_location_category_and_sublocation_override_resolution():
+def test_location_category_and_sublocation_override_resolution(tmp_path):
     lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True,
                               racking_aisles=0, hazmat_aisles=0, oversize_nodes=0,
+                              plan_location_map=clean_location_map(tmp_path),
                               shelf_slots_per_node={"S": 0, "M": 1}))
 
     bay_name = "A1_1"
-    assert len(lay.resolved_sublocations(bay_name)) == 2
+    assert len(lay.resolved_sublocations(bay_name)) == 1       # default node type: one compartment
 
     lay.location_sublocation_overrides[bay_name] = [
         {"category": "standard", "width_cm": 120.0, "length_cm": 50.0, "height_cm": 70.0},
@@ -62,9 +77,9 @@ def test_layout_uses_two_shelf_sublocations_by_default():
     assert lay.shelf_sublocation_dims_cm == [(100.0, 60.0, 66.0), (100.0, 60.0, 66.0)]
 
 
-def test_shelf_sublocations_report_article_and_quantity():
+def test_shelf_sublocations_report_article_and_quantity(tmp_path):
     lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0,
-                              hazmat_aisles=0, oversize_nodes=0,
+                              hazmat_aisles=0, oversize_nodes=0, plan_location_map=clean_location_map(tmp_path),
                               shelf_slots_per_node={"S": 0, "M": 1}))
     node = lay.index["A1_1"]
     slots = [slot for slot, slot_node in enumerate(lay.slot_node) if slot_node == node]
@@ -82,8 +97,8 @@ def test_shelf_sublocations_report_article_and_quantity():
 
     assert node_states[0]["article_id"] == "SKU-A"
     assert node_states[0]["article_count"] == 7
-    assert node_states[1]["empty"]
-    assert node_states[1]["article_count"] == 0
+    assert len(node_states) == 1
+    assert 0.0 < node_states[0]["fill"] <= 1.0
 
     picked_states = rp.shelf_sublocation_states(100.0)
     picked_node_states = [state for state in picked_states if state["node_name"] == "A1_1"]
@@ -169,7 +184,7 @@ def test_bay_grid_category_defaults():
                               shelf_slots_per_bay={"S": 0, "M": 1}))
     bay = "A7_5"
     resolved = lay.resolved_sublocations(bay)
-    assert len(resolved) == 2
+    assert len(resolved) == 1
     assert all(value["width_cm"] == 100.0 for value in resolved)
 
 
@@ -208,7 +223,7 @@ def test_invariants():
     assert final == q("stock_init") + q("stored") - q("picked")
 
 
-@pytest.mark.parametrize("cat,names", [(c, [n for n in r if n != "replay"]) for c, r in REGISTRY.items()])
+@pytest.mark.parametrize("cat,names", [(c, [n for n in r if n not in ("replay", "external", "ware_ops")]) for c, r in REGISTRY.items()])
 def test_every_strategy_runs(cat, names):
     for n in names:
         spec = {"name": n, "interval_min": 30} if n == "wave" else n
@@ -513,3 +528,1047 @@ def test_workers_stand_at_access_nodes_when_picking():
         assert abs(float(r.info.rstrip("m")) - lay.D[lay.index[r.node], lay.index[r.node_to]]) < 0.06
     picked = ev[ev.event == "picked"].node.dropna()
     assert picked.str.startswith(("A", "OV")).all()               # picks happen at bays / oversize places
+
+
+def _compartment_layout(tmp_path):
+    """Plan layout whose location map defines node types A (2 small, 1 medium, 2 large) and C (3 small, 3 medium)."""
+    import json
+    from pathlib import Path
+    base = json.loads((Path(__file__).resolve().parents[1] / "assets" / "shelf_locations.json").read_text("utf-8"))
+    base.update({
+        "sublocation_categories": {"small": {"name": "Small", "width_cm": 60, "length_cm": 40, "height_cm": 40},
+                                   "medium": {"name": "Medium", "width_cm": 100, "length_cm": 60, "height_cm": 66},
+                                   "large": {"name": "Large", "width_cm": 120, "length_cm": 80, "height_cm": 100}},
+        "location_categories": {
+            "standard": {"name": "Standard", "sublocations": [{"category": "medium", "overrides": {}}]},
+            "A": {"name": "A", "sublocations": [{"category": c, "overrides": {}}
+                                                for c in ["small", "small", "medium", "large", "large"]]},
+            "C": {"name": "C", "sublocations": [{"category": c, "overrides": {}}
+                                                for c in ["small"] * 3 + ["medium"] * 3]}},
+        "location_category_assignments": {"A5_1": "A", "A5_2": "C"}})
+    path = tmp_path / "locations.json"
+    path.write_text(json.dumps(base), encoding="utf-8")
+    return Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=2, hazmat_aisles=1,
+                               oversize_nodes=0, plan_location_map=str(path), compartment_slots=True))
+
+
+def test_compartments_become_one_slot_each(tmp_path):
+    lay = _compartment_layout(tmp_path)
+    slots = lambda n: np.flatnonzero(lay.slot_node == lay.index[n])  # noqa: E731
+    a, c, plain = slots("A5_1"), slots("A5_2"), slots("A5_3")
+    assert len(a) == 5 and len(c) == 6 and len(plain) == 1          # unassigned node: default type, one compartment
+    assert list(lay.slot_type[a]) == ["small", "small", "medium", "large", "large"]
+    assert lay.slot_vol[a[0]] == pytest.approx(60 * 40 * 40 / 1000)
+    assert list(lay.slot_dims[a[4]]) == [120, 100, 80]
+    assert [lay.slot_sublocation_names[int(s)] for s in a] == [f"A5_1-{k}" for k in range(1, 6)]
+    assert (lay.slot_area[a] == "shelf").all()
+
+
+def test_compartment_mode_simulation_keeps_one_sku_per_compartment(tmp_path):
+    lay = _compartment_layout(tmp_path)
+    sc = Scenario(layout=lay.cfg)
+    sc.workload.days, sc.workload.orders, sc.workload.skus = 3, 200, 150
+    from warehousesim.data.synthetic import generate
+    ev, wh = run(sc, generate(sc.workload, sc.seed), lay)
+    held = wh.inv.slot_sku
+    stock = {slot: [s for s, d in wh.inv.sku_slots.items() if slot in d] for slot in held}
+    assert all(len(v) <= 1 for v in stock.values())
+    rp = Replay(ev, lay)
+    states = [x for x in rp.shelf_sublocation_states(2 * 3600) if x["node_name"] == "A5_1"]
+    assert len(states) == 5 and all(0.0 <= x["fill"] <= 1.0 for x in states)
+
+
+def test_compartment_helpers():
+    from warehousesim.ui import compartments as cp
+    m = {}
+    cp.ensure_defaults(m)
+    assert len(m["location_categories"]["standard"]["sublocations"]) == 1
+    cp.assign_type(m, ["A5_1", "A5_2"], "A")
+    cp.assign_type(m, ["A5_2"], "standard")
+    assert m["location_category_assignments"] == {"A5_1": "A"}
+    subs = cp.sublocations_from_counts({"small": 2, "medium": 1, "large": 2})
+    assert cp.type_counts({"sublocations": subs}) == {"small": 2, "medium": 1, "large": 2}
+
+
+def _walker_scenario(tmp_path, release, **overrides):
+    """Plan scenario, walkers only; every shelf node gets 6 compartments so that all SKUs have room."""
+    import json
+    from pathlib import Path
+    from warehousesim.config import SCENARIO_DIR
+    base = json.loads((Path(__file__).resolve().parents[1] / "assets" / "shelf_locations.json").read_text("utf-8"))
+    cat = {"category": "m", "overrides": {}}
+    base.update(sublocation_categories={"m": {"name": "M", "width_cm": 100, "length_cm": 60, "height_cm": 66}},
+                location_categories={"standard": {"name": "S", "sublocations": [cat]},
+                                     "X": {"name": "X", "sublocations": [cat] * 6}},
+                location_category_assignments={n: "X" for n in base["shelf_locations"]})
+    path = tmp_path / "loc.json"
+    path.write_text(json.dumps(base), encoding="utf-8")
+    sc = Scenario.from_yaml(SCENARIO_DIR / "plan.yaml")
+    sc.workload.days, sc.workload.orders = 3, 300
+    sc.layout.plan_location_map = str(path)
+    sc.strategies.release = release
+    for k, v in overrides.items():
+        if k.startswith("workload."):
+            setattr(sc.workload, k.split(".", 1)[1], v)
+        else:
+            setattr(sc, k, v)
+    from warehousesim.data.synthetic import generate
+    ev, wh = run(sc, generate(sc.workload, sc.seed), Layout(sc.layout))
+    return sc, ev, wh
+
+
+def test_walker_only_has_no_forklift_or_packing_work(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    done = set(ev[ev.event == "task_end"]["info"])
+    assert done <= {"pick", "putaway_shelf", "depalletize", "return_check", "deliver"}
+    assert {w.role for w in wh.workers} == {"picker", "receiver"}
+    assert (ev.event == "shipped").sum() == (ev.event == "order_arrived").sum() > 0
+
+
+def test_pick_list_batch_size_groups_orders_into_tours(tmp_path):
+    tours = lambda ev: int(((ev.event == "task_end") & (ev["info"] == "pick")).sum())  # noqa: E731
+    _, ev1, _ = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    big = dict(bin_volume_l=1e9, bin_kg=1e9, trolley_volume_l=1e9, trolley_kg=1e9)       # capacity not binding
+    _, ev4, _ = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 4, "max_wait_min": 20}, **big)
+    assert tours(ev1) == (ev1.event == "order_released").sum()          # size 1: one tour per order
+    assert tours(ev4) < tours(ev1) * 0.6
+    assert (ev4.event == "shipped").sum() == (ev4.event == "order_arrived").sum()   # nothing stays on the list
+
+
+def test_pick_list_releases_only_at_scheduled_times(tmp_path):
+    _, ev, _ = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 3, "sort": "due_date",
+                                           "release_times": [8, 11, 14]})
+    hours = {round(t % 86400 / 3600, 2) for t in ev[ev.event == "order_released"].ts}
+    assert hours <= {8.0, 11.0, 14.0} and hours
+
+
+def test_pick_list_validates_parameters():
+    with pytest.raises(ValueError):
+        REGISTRY["release"]["pick_list"](batch_size=0)
+    with pytest.raises(ValueError):
+        REGISTRY["release"]["pick_list"](batch_method="random")
+
+
+def test_order_structure_spans_the_configured_ranges():
+    from warehousesim.data.synthetic import SyntheticConfig, generate
+    cfg = SyntheticConfig(days=3, orders=600, skus=300, production_share=0.0,
+                          lines_dist="uniform", qty_dist="uniform")
+    o = generate(cfg, 1).orders
+    lines = o.groupby("order_id").size()
+    assert lines.min() == 1 and lines.max() == 20 and o.qty.min() == 1 and o.qty.max() <= 50
+    assert o.groupby("order_id").sku.nunique().eq(lines).all()      # one line per article within an order
+    with pytest.raises(ValueError):
+        generate(SyntheticConfig(days=1, orders=5, skus=50, lines_dist="zipf"), 1)
+
+
+def test_external_routing_and_dispatching_hooks(tmp_path):
+    import sys
+    (tmp_path / "ext_algos.py").write_text(
+        "def reverse(sim, start, stops, **kw):\n    return list(reversed(stops))\n"
+        "def bad(sim, start, stops, **kw):\n    return stops[:-1]\n"
+        "def last(sim, worker, tasks, **kw):\n    return tasks[-1]\n"
+        "def pairs(sim, orders, batch_size, **kw):\n    ids = [o['id'] for o in orders]\n"
+        "    return [ids[i:i + 2] for i in range(0, len(ids) - len(ids) % 2, 2)]\n", encoding="utf-8")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        from warehousesim.strategies import make
+        stops = [(1, "a", 1, "o"), (2, "b", 1, "o"), (3, "c", 1, "o")]
+        assert make("routing", {"name": "external", "function": "ext_algos:reverse"}).order(None, 0, stops) == stops[::-1]
+        with pytest.raises(ValueError, match="every given stop"):
+            make("routing", {"name": "external", "function": "ext_algos:bad"}).order(None, 0, stops)
+        with pytest.raises(ImportError):
+            make("routing", {"name": "external", "function": "no_such_module:f"})
+        tasks = [object(), object()]
+        assert make("dispatching", {"name": "external", "function": "ext_algos:last"}).select(None, None, tasks) is tasks[1]
+        sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 2,
+                                                 "batch_method": "external:ext_algos:pairs", "max_wait_min": 20},
+                                      bin_volume_l=1e9, bin_kg=1e9, trolley_volume_l=1e9, trolley_kg=1e9)
+        picks = int(((ev.event == "task_end") & (ev["info"] == "pick")).sum())
+        assert picks <= (ev.event == "order_arrived").sum() * 0.75         # customer orders in pairs (production orders go alone)
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("ext_algos", None)
+
+
+def test_ware_ops_export_shapes_and_id_map(tmp_path):
+    from warehousesim.integrations import ware_ops as wo
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    orders = [{"id": "O1", "ts": 10.0, "due": 99.0, "lines": [("SKU00001", 3), ("SKU00002", 1)]}]
+    data = wo.export_all(wh, orders)
+    o = data["orders"][0]
+    assert o["order_id"] == 0 and len(o["order_positions"]) == 2 and o["order_positions"][0]["amount"] == 3
+    skus = data["maps"]["skus"]
+    assert skus.to_str[o["order_positions"][0]["article_id"]] == "SKU00001"
+    assert {"article_id", "weight", "volume", "length", "width", "height"} <= set(data["articles"][0])
+    assert data["layout"]["distance_matrix"].shape[0] == len(wh.layout.names)
+    assert data["storage"] and {"x", "y", "article_id", "amount"} <= set(data["storage"][0])
+    if wo.library_available():                       # Python 3.13 environment with ware_ops_algos
+        assert wo.require_library().__name__ == "ware_ops_algos"
+    else:
+        with pytest.raises(ImportError, match="3.13"):
+            wo.require_library()
+
+
+@pytest.mark.skipif(not __import__("importlib.util").util.find_spec("ware_ops_algos"),
+                    reason="ware_ops_algos not installed (Python 3.13 environment)")
+@pytest.mark.parametrize("algorithm", ["s_shape", "return", "midpoint", "largest_gap", "nearest_neighbour", "u_shape",
+                                       "pick_list"])
+def test_ware_ops_routing_visits_every_stop_without_fallback(tmp_path, algorithm):
+    from warehousesim.strategies import make
+    routing = make("routing", {"name": "ware_ops", "algorithm": algorithm})
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sim, lay = wh, wh.layout
+    shelf = [i for i in range(lay.n_slots) if lay.slot_area[i] == "shelf"]
+    rng = np.random.default_rng(3)
+    for _ in range(25):
+        slots = rng.choice(shelf, size=int(rng.integers(2, 15)), replace=False)
+        stops = [(int(s), f"SKU{int(s):05d}", 1, "o") for s in slots]
+        out = routing.order(sim, lay.PACK, stops)
+        assert sorted(map(id, out)) == sorted(map(id, stops))
+    assert routing.fallbacks == 0
+
+
+@pytest.mark.skipif(not __import__("importlib.util").util.find_spec("ware_ops_algos"),
+                    reason="ware_ops_algos not installed (Python 3.13 environment)")
+def test_ware_ops_grid_maps_our_walkway_to_aisles_and_positions():
+    from warehousesim.integrations.ware_ops_grid import WareOpsGrid
+    lay = Layout(LayoutConfig(aisles=12, positions=22, building_plan=True, racking_aisles=0, hazmat_aisles=1,
+                              oversize_nodes=0))
+    g = WareOpsGrid(lay)
+    assert g.tuple_of["W3_5"] == (3, 5) and g.tuple_of["FX3"] == (3, 0) and g.tuple_of["BX3"] == (3, 23)
+    assert g.tuple_of["PACK"][0] == 0                                        # halls: aisle 0
+    assert g.closest_node_to_start[1] == g.min_pos
+    assert g.distance_matrix.shape[0] == len(g.names)
+    d = g.distance_matrix.at[(1, 1), (1, 2)] if (1, 1) in g.node_to_idx else None
+    assert d is None or d > 0
+
+
+def test_ware_ops_routing_without_library_gives_clear_error():
+    from warehousesim.integrations import ware_ops as wo
+    from warehousesim.strategies import make
+    if wo.library_available():
+        pytest.skip("library is installed")
+    with pytest.raises(ImportError, match="3.13"):
+        make("routing", {"name": "ware_ops", "algorithm": "s_shape"})
+
+
+@pytest.mark.skipif(not __import__("importlib.util").util.find_spec("ware_ops_algos"),
+                    reason="ware_ops_algos not installed (Python 3.13 environment)")
+@pytest.mark.parametrize("params", [
+    {"algorithm": "fifo"}, {"algorithm": "due_date"}, {"algorithm": "random"},
+    {"algorithm": "seed"}, {"algorithm": "seed", "seed": "closest_to_depot", "similarity": "min_distance"},
+    {"algorithm": "clark_wright", "routing": "s_shape", "time_limit": 5}])
+def test_ware_ops_batching_groups_waiting_orders(tmp_path, params):
+    from warehousesim.integrations.ware_ops_batching import group
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    orders = []
+    for i in range(9):
+        skus = list(wh.inv.sku_slots)[i * 3:i * 3 + 3]
+        orders.append(dict(id=i, due=3600.0 * (i + 1), t=float(i), lines=[(k, 1) for k in skus]))
+    groups = group(wh, orders, 3, **params)
+    ids = sorted(i for g in groups for i in g)
+    assert ids == list(range(9))                       # every order exactly once
+    assert all(1 <= len(g) <= 3 for g in groups)
+
+
+def test_ware_ops_batch_method_without_library_gives_clear_error():
+    from warehousesim.integrations import ware_ops as wo
+    from warehousesim.strategies import make
+    if wo.library_available():
+        pytest.skip("library is installed")
+    rel = make("release", {"name": "pick_list", "batch_size": 3, "batch_method": "ware_ops"})
+    with pytest.raises(ImportError, match="3.13"):
+        rel.external(None, [], 3)
+
+
+@pytest.mark.skipif(not __import__("importlib.util").util.find_spec("ware_ops_algos"),
+                    reason="ware_ops_algos not installed (Python 3.13 environment)")
+@pytest.mark.parametrize("rule", ["fifo", "spt", "lpt", "edd", "erd", "ms", "mdd", "edd_spt"])
+def test_ware_ops_dispatching_runs_and_picks_by_rule(tmp_path, rule):
+    from warehousesim.api import run
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sc.strategies.dispatching = {"name": "ware_ops", "rule": rule}
+    sc.workload.orders = 150
+    ev2, wh2 = run(sc, wh.wl, wh.layout)
+    assert wh2.dispatching.rule == rule
+    assert len(ev2) > 0
+
+
+def test_ware_ops_dispatching_without_library_gives_clear_error():
+    from warehousesim.integrations import ware_ops as wo
+    from warehousesim.strategies import make
+    if wo.library_available():
+        pytest.skip("library is installed")
+    with pytest.raises(ImportError, match="3.13"):
+        make("dispatching", {"name": "ware_ops", "rule": "edd"})
+
+
+def test_pick_list_releases_incomplete_batch_exactly_at_max_wait():
+    import simpy
+    from warehousesim.strategies.release import PickList
+
+    class FakeSim:
+        def __init__(self):
+            self.env, self.released = simpy.Environment(), []
+            self.t_end = 1e9
+
+        def order_volume(self, o):
+            return 1.0
+
+        def order_aisles(self, o):
+            return set()
+
+        def release_batch(self, orders):
+            self.released.append((self.env.now, [o["id"] for o in orders]))
+
+    sim, pl = FakeSim(), PickList(batch_size=3, max_wait_min=10)
+
+    def arrivals():
+        for i, t in enumerate((0.0, 120.0)):
+            yield sim.env.timeout(t - sim.env.now)
+            pl.on_arrival(sim, dict(id=i, due=1e9, lines=[]))
+
+    sim.env.process(arrivals())
+    sim.env.run(until=3000)
+    assert sim.released == [(600.0, [0, 1])]               # exactly arrival + 10 min, no polling delay
+    assert pl._armed is None
+
+
+def test_walker_only_serves_production_orders_with_walkers_via_gitterboxen(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    arrived = ev[ev.event == "order_arrived"]
+    prod = arrived[arrived["info"].str.contains("kind=production")]
+    cust = arrived[arrived["info"].str.contains("kind=customer")]
+    assert len(prod) > 0 and len(cust) > 0                              # both kinds are generated and kept
+    ends = ev[ev.event == "task_end"]
+    delivered = ends[ends["info"] == "deliver"]
+    assert len(delivered) > 0
+    assert set(delivered.worker.str[:6]) <= {w.id[:6] for w in wh.workers if w.role == "picker"}   # walkers, no forklift
+    assert not any(w.role == "driver" for w in wh.workers)
+    shipped = set(ev[ev.event == "shipped"].order_id)
+    assert set(prod.order_id) & shipped                                 # production orders reach the production
+    packed = set(ev[ev.event == "packed"].order_id)
+    assert not (set(prod.order_id) & packed)                            # production does not go through packing
+    assert wh.gb_free <= wh.sc.gitterboxen
+
+
+def test_walker_tours_use_trolley_for_heavy_and_production_else_bin(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1}, heavy_kg=2.0, trolleys=2)
+    picked = ev[ev.event == "picked"]
+    assert set(picked["info"].dropna()) == {"trolley", "bin"}
+    arrived = ev[ev.event == "order_arrived"]
+    prod_ids = set(arrived[arrived["info"].str.contains("kind=production")].order_id)
+    # production: always trolley (ends in the Gitterbox); a bin tour never contains a heavy article
+    assert set(picked[picked.order_id.isin(prod_ids)]["info"]) == {"trolley"}
+    bins = picked[picked["info"] == "bin"]
+    assert not any(wh.heavy.get(k) for k in bins.sku)
+    # customer tour with a heavy article -> trolley for the whole tour
+    heavy_orders = set(picked[picked.sku.map(lambda k: bool(wh.heavy.get(k)))].order_id)
+    cust_heavy = picked[picked.order_id.isin(heavy_orders - prod_ids)]
+    assert set(cust_heavy["info"]) == {"trolley"}
+    assert wh.trolleys_free == 2                                          # all trolleys are back at the end
+    assert len(set(picked[picked["info"] == "trolley"].order_id)) > 0
+
+
+def test_carrier_capacity_limits_batches(tmp_path):
+    tours = lambda ev: int(((ev.event == "task_end") & (ev["info"] == "pick")).sum())  # noqa: E731
+    rel = {"name": "pick_list", "batch_size": 4, "max_wait_min": 20}
+    big = dict(bin_volume_l=1e9, bin_kg=1e9, trolley_volume_l=1e9, trolley_kg=1e9)
+    _, ev_big, _ = _walker_scenario(tmp_path, rel, **big)
+    _, ev_small, wh = _walker_scenario(tmp_path, rel, bin_volume_l=20.0, bin_kg=5.0, trolley_volume_l=60.0,
+                                       trolley_kg=30.0)
+    assert tours(ev_small) > tours(ev_big)                               # small carriers -> more, smaller tours
+    # every released multi-order tour respects its capacity
+    for o in wh.batch_log if hasattr(wh, "batch_log") else []:
+        assert wh.batch_fits(o)
+    assert (ev_small.event == "shipped").sum() == (ev_small.event == "order_arrived").sum()
+
+
+def test_batch_fits_uses_trolley_capacity_for_heavy_articles(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1}, heavy_kg=2.0)
+    heavy = next(k for k, v in wh.heavy.items() if v)
+    light = next(k for k, v in wh.heavy.items() if not v)
+    wh.sc.bin_volume_l, wh.sc.bin_kg, wh.sc.trolley_volume_l, wh.sc.trolley_kg = 1.0, 1.0, 1e9, 1e9
+    o = lambda sku: dict(id=sku, due=0.0, lines=[(sku, 1)], kind="customer")      # noqa: E731
+    assert wh.batch_fits([o(heavy), o(light)])                           # heavy -> trolley capacity
+    assert not wh.batch_fits([o(light), o(light)])                       # light only -> tiny bin
+    assert wh.batch_fits([o(light)])                                     # a single order always goes
+
+
+def test_article_handling_types_cost_time_and_default_to_direct(tmp_path):
+    from warehousesim.data.synthetic import SyntheticConfig, generate
+    wl = generate(SyntheticConfig(days=2, orders=50, skus=300, unpack_share=0.2, repack_share=0.1), 1)
+    share = wl.skus.handling.value_counts(normalize=True)
+    assert set(wl.skus.handling) == {"direct", "unpack", "repack"}
+    assert 0.05 < share["repack"] < 0.2 and 0.1 < share["unpack"] < 0.3
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    h = ev[ev.event == "handling"]
+    assert len(h) > 0 and set(h["info"]) <= {"unpack", "repack"}
+    assert all(wh.handling[k] == t for k, t in zip(h.sku, h["info"]))
+    base = h[h["info"] == "unpack"].duration.mean(), h[h["info"] == "repack"].duration.mean()
+    assert base[1] > base[0]                                             # repacking takes longer than unpacking
+    picked = ev[ev.event == "picked"]
+    direct = picked[picked.sku.map(lambda k: wh.handling[k] == "direct")]
+    assert len(direct) > 0 and not (set(direct.sku) & set(h.sku))        # direct articles never get handling time
+
+
+def test_fixed_articles_own_one_place_chaotic_ones_never_use_it(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1}, **{"workload.fixed_share": 0.3})
+    assert wh.fixed_slot and len(wh.fixed_slot) <= 0.35 * 300 + 400            # some fixed articles got a place
+    owner = {s: k for k, s in wh.fixed_slot.items()}
+    assert len(owner) == len(wh.fixed_slot)                                   # one place per article, no sharing
+    placed = ev[ev.event.isin(["stock_init", "stored"])]
+    placed = placed[placed.slot.isin(list(owner))]
+    assert len(placed) > 0
+    assert all(owner[int(s)] == k for s, k in zip(placed.slot, placed.sku))   # only the owner is ever stored there
+    first = ev[ev.event == "stock_init"].drop_duplicates("sku").set_index("sku")
+    hit = [first.slot[k] == s for k, s in wh.fixed_slot.items() if k in first.index]
+    assert hit and sum(hit) / len(hit) > 0.9                                  # initial stock goes to the fixed place
+
+
+def test_fixed_location_column_assigns_a_given_place_and_block_mode(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sku = next(k for k in wh.putaway_mode)
+    from warehousesim.data.synthetic import generate
+    wl = generate(sc.workload, sc.seed)
+    wl.skus["putaway_mode"] = "chaotic"
+    target = next(n for n in wh.layout.names if n.startswith("A5_") and wh.layout.index[n] in set(wh.layout.slot_node))
+    wl.skus.loc[wl.skus.sku == sku, ["putaway_mode", "fixed_location"]] = ["fixed", target]
+    sc.fixed_full = "block"
+    ev2, wh2 = run(sc, wl, wh.layout)
+    assert wh2.fixed_slot[sku] in set(__import__("numpy").flatnonzero(wh2.layout.slot_node == wh2.layout.index[target]))
+    assert (ev2.event == "fixed_slot").sum() == 1
+
+
+@pytest.mark.parametrize("name", ["fill_existing", "best_fit", "balance_aisles", "nearest_to_pack", "heavy_near_pack"])
+def test_new_putaway_strategies_run_and_store_everything(tmp_path, name):
+    from warehousesim.api import run as run_
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sc.strategies.putaway = name
+    from warehousesim.data.synthetic import generate
+    ev2, wh2 = run_(sc, generate(sc.workload, sc.seed), wh.layout)
+    assert (ev2.event == "stored").sum() > 0 and (ev2.event == "putaway_blocked").sum() == 0
+
+
+def test_fill_existing_adds_to_the_slot_that_already_holds_the_sku(tmp_path):
+    from warehousesim.strategies import make
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sku = next(k for k, v in wh.inv.sku_slots.items() if v)
+    slot = next(iter(wh.inv.sku_slots[sku]))
+    wh.inv.free[slot] = wh.layout.slot_vol[slot]                          # make sure there is room
+    hu = dict(sku=sku, qty=1, volume=wh.uv[sku], src=wh.layout.IN, tier="forward")
+    assert make("putaway", "fill_existing").choose(wh, hu) in wh.inv.sku_slots[sku]
+
+
+def test_article_table_roundtrip_and_applied_by_the_simulation(tmp_path):
+    from warehousesim.data.articles import apply_table, diff_rows, load_table, merge_skus
+    from warehousesim.data.synthetic import generate
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    wl = generate(sc.workload, sc.seed)
+    base = merge_skus(wl.skus, None)
+    sku_a, sku_b = base.sku[0], base.sku[1]
+    edited = base.copy()
+    edited.loc[0, ["putaway_mode", "handling"]] = ["fixed", "repack"]
+    edited.loc[1, "handling"] = "unpack"
+    rows = diff_rows(base, edited)
+    assert list(rows.sku) == [sku_a, sku_b]                                # only the changed articles are stored
+    assert rows.loc[1, "putaway_mode"] == ""                               # unchanged cells stay empty
+    path = tmp_path / "articles.csv"
+    rows.to_csv(path, index=False)
+    assert load_table(path) is not None
+    out = merge_skus(wl.skus, path)
+    assert out.loc[0, "putaway_mode"] == "fixed" and out.loc[0, "handling"] == "repack"
+    assert out.loc[1, "handling"] == "unpack" and out.loc[1, "putaway_mode"] == base.loc[1, "putaway_mode"]
+    assert apply_table(wl, None) is wl                                     # no file -> workload untouched
+    sc.article_table = str(path)
+    ev2, wh2 = run(sc, wl, wh.layout)
+    assert wh2.handling[sku_a] == "repack" and wh2.handling[sku_b] == "unpack"
+    assert sku_a in wh2.fixed_slot or (ev2.event == "fixed_unassigned").any()
+    path.write_text("sku,handling\nSKU00000,oops\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid handling"):
+        load_table(path)
+
+
+def test_random_initial_stock_hits_the_fill_level_and_abc_split(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1}, initial_stock="random",
+                                  initial_fill=0.4, initial_abc_share={"A": 0.6, "B": 0.3, "C": 0.1})
+    r = wh.initial_report
+    assert r["mode"] == "random" and abs(r["fill_slots"] - 0.4) < 0.02            # share of occupied compartments
+    assert 0.0 < r["fill_volume"] < r["fill_slots"] + 1e-9                         # partly filled compartments
+    init = ev[ev.event == "stock_init"]
+    cls = init.sku.map(wh.abc).value_counts(normalize=True)
+    assert cls["A"] > cls["B"] > cls["C"]                                          # 60 / 30 / 10 split
+    assert abs(cls["A"] - 0.6) < 0.05
+    assert init.slot.is_unique                                                     # one SKU (one stock row) per compartment
+    sc2, ev2, wh2 = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1}, initial_stock="random",
+                                     initial_fill=0.4, initial_abc_share={"A": 0.6, "B": 0.3, "C": 0.1})
+    assert ev[ev.event == "stock_init"].sku.tolist() == ev2[ev2.event == "stock_init"].sku.tolist()   # reproducible
+
+
+def test_initial_stock_file_is_checked_and_placed(tmp_path):
+    from warehousesim.data.initial_fill import check_rows, location_table, read_file
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    lay, sk = wh.layout, wh.wl.skus
+    locs = location_table(lay)
+    a, b, c = locs.location[0], locs.location[1], locs.location[2]
+    sku1, sku2 = sk.sku[0], sk.sku[1]
+    uv = float(sk.unit_volume[0])
+    fits = int(locs.volume_l[0] // uv)
+    f = tmp_path / "init.csv"
+    f.write_text("\n".join(["location,sku,qty",
+                            f"{a},{sku1},{max(1, fits)}",             # ok
+                            f"{b},{sku1},{fits + 1000}",              # too many units for the volume
+                            f"{b},NOPE,1",                            # unknown SKU
+                            f"NOWHERE,{sku2},1",                      # unknown location
+                            f"{c},{sku2},0",                          # qty must be positive
+                            f"{a},{sku2},1"]), encoding="utf-8")      # compartment a already holds sku1
+    ok, issues = check_rows(read_file(f), lay, sk)
+    assert list(ok.location) == [a] and len(issues) == 5
+    text = " | ".join(issues.problem)
+    assert "does not fit by volume" in text and "unknown SKU" in text and "unknown location" in text
+    assert "positive" in text and "one SKU per compartment" in text
+    sc.initial_stock, sc.initial_stock_file = "file", str(f)
+    from warehousesim.data.synthetic import generate
+    ev2, wh2 = run(sc, generate(sc.workload, sc.seed), lay)
+    init = ev2[ev2.event == "stock_init"]
+    assert len(init) == 1 and init.sku.iloc[0] == sku1 and int(init.slot.iloc[0]) == int(locs.slot[0])
+    assert wh2.initial_report["mode"] == "file" and wh2.initial_report["occupied"] == 1
+    assert len(wh2.initial_report["issues"]) == 5
+
+
+def test_initial_abc_share_must_add_up_to_100_percent():
+    from pydantic import ValidationError
+    Scenario(initial_abc_share={"A": 0.5, "B": 0.3, "C": 0.2})
+    Scenario(initial_abc_share={"A": 1 / 3, "B": 1 / 3, "C": 1 / 3})
+    for bad in ({"A": 0.5, "B": 0.3, "C": 0.3}, {"A": 0.5, "B": 0.3}, {"A": 1.2, "B": -0.2, "C": 0.0},
+                {"A": 0.5, "B": 0.3, "X": 0.2}):
+        with pytest.raises(ValidationError, match="initial_abc_share"):
+            Scenario(initial_abc_share=bad)
+
+
+def test_detailed_view_compartments_do_not_overlap_and_are_filled_by_bin(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1}, initial_stock="random")
+    fig = warehouse_figure(Replay(ev, wh.layout), [3600.0, 7200.0], detailed_shelf_view=True)
+    outline = next(t for t in fig.data if t.name == "Compartment outline")
+    xs = np.array([np.nan if v is None else v for v in outline.x], float).reshape(-1, 6)[:, :4]
+    ys = np.array([np.nan if v is None else v for v in outline.y], float).reshape(-1, 6)[:, :4]
+    L, R, B, T = xs.min(1), xs.max(1), ys.min(1), ys.max(1)
+    over = sum(int(((L < R[a] - 1e-6) & (R > L[a] + 1e-6) & (B < T[a] - 1e-6) & (T > B[a] + 1e-6)).sum()) - 1
+               for a in range(len(L)))
+    assert len(L) == int((wh.layout.slot_area == "shelf").sum()) and over == 0       # nothing lies on top of another
+    names = [t.name for t in fig.data]
+    assert {"empty", "1-25 % full", "75-100 %", "Sublocations", "Workers"} <= set(names)
+    assert len(fig.frames) == 2 and all(len(f.data) == len(fig.frames[0].data) for f in fig.frames)
+
+
+def test_comparison_statistics_pair_by_seed():
+    from warehousesim.analysis.compare import paired_vs_first, summarize
+    rows = []
+    for seed, noise in zip(range(1, 7), (0.0, 1.0, -1.0, 2.0, -2.0, 0.5)):       # shared seed noise cancels in pairs
+        rows.append({"variant": "A", "seed": seed, "km": 100 + 10 * noise})
+        rows.append({"variant": "B", "seed": seed, "km": 90 + 10 * noise})
+    raw = pd.DataFrame(rows)
+    s = summarize(raw, ["km"])
+    assert list(s.variant) == ["A", "B"] and (s.runs == 6).all() and s["km ±95%"].iloc[0] > 5
+    pv = paired_vs_first(raw, "km", 0.1)
+    assert abs(pv.difference.iloc[0] + 10) < 1e-9 and pv["±95%"].iloc[0] < 1e-9 and pv.clear.iloc[0] == "yes"
+
+
+def test_handling_time_follows_configured_mean_and_distribution(tmp_path):
+    out = {}
+    for dist in ("lognormal", "normal"):
+        sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1},
+                                      **{"workload.unpack_share": 1.0, "workload.repack_share": 0.0})
+        sc2 = sc.model_copy(deep=True)
+        sc2.times.unpack_base, sc2.times.unpack_per_unit = 100.0, 0.0
+        sc2.times.unpack_noise, sc2.times.unpack_dist = 0.3, dist
+        ev2, _ = run(sc2)
+        d = ev2[ev2.event == "handling"].duration
+        assert len(d) > 50 and abs(d.mean() - 100) < 6 and 15 < d.std() < 45 and d.min() > 0
+        out[dist] = d
+    assert abs(out["lognormal"].skew()) > abs(out["normal"].skew())      # lognormal has the long right tail
+    with pytest.raises(Exception):
+        Scenario(times={"unpack_dist": "uniform"})
+
+
+def test_handling_steps_fill_the_handling_time_and_show_in_the_hover(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1},
+                                  **{"workload.unpack_share": 0.0, "workload.repack_share": 1.0})
+    h = ev[ev.event == "handling"].iloc[0]
+    st_ = ev[(ev.event == "handling_step") & (ev.worker == h.worker) & (ev.ts >= h.ts) & (ev.ts < h.ts + h.duration - 1e-6)]
+    n = len(sc.times.repack_steps)
+    first = st_.iloc[:n]
+    assert len(first) == n and abs(first.duration.sum() - h.duration) < 1e-6
+    assert abs(first.ts.iloc[0] - h.ts) < 1e-6 and abs(first.ts.iloc[-1] + first.duration.iloc[-1] - h.ts - h.duration) < 1e-6
+    rp = Replay(ev, wh.layout)
+    mid = first.ts.iloc[2] + first.duration.iloc[2] / 2                      # middle of the third step
+    row = rp.positions(mid).set_index("worker").loc[h.worker]
+    assert sc.times.repack_steps[2].name in row.activity and "step 3/5" in row.activity and "still" in row.activity
+    # the split follows the step weights; one setting without steps keeps the old single wait
+    sc2 = sc.model_copy(deep=True)
+    sc2.times.repack_steps = []
+    ev2, _ = run(sc2)
+    assert not ev2["info"].astype(str).str.startswith("repack|").any() and (ev2.event == "handling").sum() > 0
+
+
+def test_pick_steps_split_the_pick_time_without_changing_it(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sc2 = sc.model_copy(deep=True)
+    sc2.times.pick_steps = []
+    ev2, _ = run(sc2)
+    assert not ev2["info"].astype(str).str.startswith("pick|").any()
+    assert (ev2.event == "picked").sum() == (ev.event == "picked").sum()          # same work, only without step events
+    picks = ev[(ev.event == "handling_step") & ev["info"].str.startswith("pick|")]
+    assert len(picks) >= 3 * (ev.event == "picked").sum() * 0.9
+    rp = Replay(ev, wh.layout)
+    r = picks.iloc[1]
+    row = rp.positions(r.ts + r.duration / 2).set_index("worker").loc[r.worker]
+    assert r["info"].split("|")[1] in row.activity and "pick" in row.activity
+
+
+def test_playback_frames_follow_the_speed_and_step_logging_can_be_switched_off(tmp_path):
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    rp = Replay(ev, wh.layout)
+    times = [8 * 3600 + i * 0.2 for i in range(50)]                          # real time: 5 pictures per second
+    fig = warehouse_figure(rp, times, frame_ms=200, workers_only=True)
+    assert len(fig.frames) == 50 and all(len(f.data) == 1 and f.data[0].name == "Workers" for f in fig.frames)
+    assert fig.layout.updatemenus[0].buttons[0].args[1]["frame"]["duration"] == 200
+    assert len(fig.layout.sliders[0].steps) <= 200
+    sc2 = sc.model_copy(deep=True)
+    sc2.log_steps = False
+    ev2, _ = run(sc2)
+    assert (ev.event == "handling_step").sum() > 0 and (ev2.event == "handling_step").sum() == 0
+    for e in ("picked", "shipped", "handling"):                             # same simulation, only fewer log lines
+        assert (ev.event == e).sum() == (ev2.event == e).sum()
+
+
+def test_live_environment_paces_pauses_and_stops():
+    import threading
+    import time
+    from warehousesim.sim.live import LiveEnvironment
+    env = LiveEnvironment(speed=1000.0, lookahead=0.0, paused=True)
+    log = []
+
+    def proc():
+        for _ in range(5):
+            yield env.timeout(60)
+            log.append(env.now)
+    env.process(proc())
+    th = threading.Thread(target=lambda: _swallow(env), daemon=True)
+    th.start()
+    time.sleep(0.3)
+    assert env.now == 0 and not log                       # paused: nothing is computed ahead
+    t0 = time.monotonic()
+    env.resume()
+    th.join(5)
+    elapsed = time.monotonic() - t0
+    assert log == [60, 120, 180, 240, 300] and 0.2 < elapsed < 2.0       # 300 s at 1000x = 0.3 s real time
+    env2 = LiveEnvironment(speed=1.0, lookahead=0.0, paused=False)       # real time, then stopped from outside
+    env2.process((lambda: (yield env2.timeout(1000)))())
+    err = []
+    th2 = threading.Thread(target=lambda: _swallow(env2, err), daemon=True)
+    th2.start()
+    time.sleep(0.2)
+    env2.stop()
+    th2.join(2)
+    assert err == ["Stopped"] and 0 <= env2.view_time() < 5
+
+
+def _swallow(env, err=None):
+    from warehousesim.sim.live import Stopped
+    try:
+        env.run()
+    except Stopped:
+        if err is not None:
+            err.append("Stopped")
+
+
+def test_live_session_streams_the_same_data_as_the_recorded_player(tmp_path):
+    import time
+    from warehousesim.ui import live_server, player
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    rec = player.build(ev, wh.layout, wh.t_end)["chunk"]
+    s = live_server.LiveSession(sc, generate(sc.workload, sc.seed), wh.layout, speed=1e9, paused=False)
+    cursor, parts, t0 = 0, [], time.time()
+    while time.time() - t0 < 120:
+        j = s.poll(cursor)
+        parts.append(j["chunk"])
+        cursor = j["cursor"]
+        if j["done"]:
+            break
+        time.sleep(0.05)
+    assert j["done"] and j["error"] is None
+    moves = lambda ch: sum(len(w["mv"]["ts"]) for w in ch["w"])           # noqa: E731
+    assert sum(moves(c) for c in parts) == moves(rec) > 100
+    assert sum(len(c["fill"]["t"]) for c in parts) == len(rec["fill"]["t"])
+    assert sorted({w["id"] for c in parts for w in c["w"]}) == sorted(w["id"] for w in rec["w"])
+    assert sum(len(c["paths"]) for c in parts) > 0 and "pick" in [k for c in parts for k in c["kinds"]]
+
+
+def test_saved_runs_roundtrip_and_queue_saves_every_finished_run(tmp_path):
+    import time
+    from warehousesim import runs as store
+    from warehousesim.ui import live_server
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    rd = tmp_path / "runs"
+    rid = store.save_run(sc, ev, wh.t_end, "my run / 1", rd)
+    assert rid.endswith("my-run-1") and (rd / rid / "master_data").is_dir() and store.list_runs(rd)[0]["id"] == rid
+    got = store.load_run(rid, rd)
+    assert len(got.events) == len(ev) and abs(got.kpis["lead_time_h_mean"] - kpis(ev, wh.t_end)["lead_time_h_mean"]) < 1e-9
+    assert abs(kpis(got.events, got.meta["t_end"])["walked_km_total"] - kpis(ev, wh.t_end)["walked_km_total"]) < 1e-6
+    assert got.scenario.model_dump() == sc.model_dump()
+    store.delete_run(rid, rd)
+    assert store.list_runs(rd) == []
+    # a queue of three different runs: one after another, each one saved, in order
+    jobs = []
+    for size in (1, 2, 3):
+        s2 = sc.model_copy(deep=True)
+        s2.strategies.release = {"name": "pick_list", "batch_size": size, "batch_method": "fcfs"}
+        jobs.append((f"batch{size}", s2))
+    q = live_server.LiveQueue(jobs, speed=1e9, paused=False, save=True, runs_dir=rd)
+    t0 = time.time()
+    while not q.finished and time.time() - t0 < 240:
+        time.sleep(0.2)
+    assert q.finished and [j["status"] for j in q.status()] == ["done"] * 3
+    saved = sorted(store.list_runs(rd), key=lambda m: m["created"] + m["name"])
+    assert sorted(m["name"] for m in saved) == ["batch1", "batch2", "batch3"]
+    assert all((rd / m["id"] / "events.parquet").exists() for m in saved)
+    r1 = next(m for m in saved if m["name"] == "batch1")
+    assert abs(store.load_run(r1["id"], rd).kpis["walked_km_total"] - kpis(ev, wh.t_end)["walked_km_total"]) < 1e-6
+
+
+def test_player_data_covers_the_recorded_run(tmp_path):
+    import json
+    from warehousesim.ui import player
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    d = player.build(ev, wh.layout, wh.t_end)
+    html = player.page(d)
+    assert "__DATA__" not in html and "__CHUNK__" not in html and "__LIVE__" not in html and "__HEIGHT__" not in html
+    json.loads(json.dumps(d))                                                # serialisable
+    ch = d["chunk"]
+    assert len(ch["w"]) == int((ev.event == "worker_defined").sum())
+    assert sum(len(w["mv"]["ts"]) for w in ch["w"]) == int((ev.event == "move").sum())
+    assert sum(len(w["sp"]["ts"]) for w in ch["w"]) == int((ev.event == "handling_step").sum())
+    assert len(d["static"]["rects"]) == 4 * int((wh.layout.slot_area == "shelf").sum())
+
+
+def test_every_article_type_can_have_its_own_phase_lists(tmp_path):
+    from warehousesim.scenarios import HandlingStep
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1},
+                                  **{"workload.unpack_share": 0.3, "workload.repack_share": 0.3})
+    kinds = wh.handling
+    sc2 = sc.model_copy(deep=True)
+    sc2.times.repack_pick_steps = [HandlingStep(name="Grab the box", seconds=5, per_unit=1),
+                                   HandlingStep(name="Carry it", seconds=15, per_unit=2)]
+    sc2.times.direct_steps = [HandlingStep(name="Label the bin", seconds=3, per_unit=0.5)]        # no total given
+    ev2 = run(sc2)[0]
+    steps = ev2[ev2.event == "handling_step"].copy()
+    steps["sku_kind"] = steps.sku.map(kinds)
+    names = lambda kind, prefix: set(steps[(steps.sku_kind == kind) & steps["info"].str.startswith(prefix)]["info"].str.split("|").str[1])   # noqa: E731
+    assert names("repack", "pick|") == {"Grab the box", "Carry it"}                 # own pick phases for repack articles
+    assert names("unpack", "pick|") == {s.name for s in sc.times.pick_steps}        # the others keep the general ones
+    assert names("direct", "direct|") == {"Label the bin"}                         # direct articles got a handling phase
+    h = ev2[(ev2.event == "handling") & (ev2["info"] == "direct")]
+    assert len(h) > 20 and h.duration.mean() > 2                                  # time = sum of the steps (3 s + 0.5 s/unit)
+    assert (ev[ev.event == "handling"]["info"] != "direct").all()                  # unchanged without direct steps
+
+
+def test_pick_time_is_the_sum_of_its_phases(tmp_path):
+    from warehousesim.scenarios import HandlingStep
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sc2 = sc.model_copy(deep=True)
+    sc2.times.pick_steps = [HandlingStep(name="a", seconds=10, per_unit=0), HandlingStep(name="b", seconds=30, per_unit=0)]
+    ev2 = run(sc2)[0]
+    st_ = ev2[(ev2.event == "handling_step") & ev2["info"].str.startswith("pick|")]
+    per_line = st_.groupby(["entity_id", "order_id", "sku"]).duration.sum()
+    assert 25 < per_line.mean() < 60                       # about 40 s per line, independent of pick_base (20 s)
+
+
+def test_compare_table_groups_seed_repetitions(tmp_path):
+    from warehousesim import runs as store
+    from warehousesim.analysis.compare import summarize
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    rd = tmp_path / "runs"
+    ids = [store.save_run(sc, ev, wh.t_end, n, rd) for n in ("a (seed 1)", "a (seed 2)", "b-s1", "b-s2")]
+    raw = store.compare_table(ids, rd)
+    assert sorted(raw.variant.unique()) == ["a", "b"] and raw.groupby("variant").size().tolist() == [2, 2]
+    assert len(summarize(raw, ["walked_km_total"])) == 2
+
+
+def test_merge_stops_does_phases_once_and_shared_location_batches_by_common_place(tmp_path):
+    from warehousesim.scenarios import HandlingStep
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 8, "batch_method": "shared_location",
+                                             "batch_params": {"level": "sku"}},
+                                  **{"workload.unpack_share": 0.3, "workload.repack_share": 0.3, "workload.skus": 12})
+    n_lines = int((ev.event == "picked").sum())
+    sc2 = sc.model_copy(deep=True)
+    sc2.merge_stops = True
+    ev2 = run(sc2)[0]
+    assert (ev2.event == "picked").sum() > 0
+    first = lambda e: e[(e.event == "handling_step") & e["info"].str.startswith("pick|Find")]       # noqa: E731
+    assert len(first(ev2)) < len(first(ev))                                  # 'find the compartment' only once per stop
+    assert len(first(ev)) == n_lines                                         # without the switch: once per line
+    assert ev2[ev2.event == "walk"].shape[0] <= ev[ev.event == "walk"].shape[0] if "walk" in set(ev.event) else True
+    # the open phase of a carton is skipped for the 2nd line of a stop, the close phase for the 1st
+    s = HandlingStep(name="x", seconds=1, scope="first"), HandlingStep(name="y", seconds=1, scope="last"), HandlingStep(name="z", seconds=1)
+    from warehousesim.sim.engine import Warehouse
+    assert [h.name for h in Warehouse._scoped(s, (0, 2))] == ["x", "z"] and [h.name for h in Warehouse._scoped(s, (1, 2))] == ["y", "z"]
+    assert [h.name for h in Warehouse._scoped(s, (0, 1))] == ["x", "y", "z"]
+    # the new batching method accepts the levels and rejects others
+    from warehousesim.strategies.release import PickList
+    for lv in PickList.LEVELS:
+        PickList(batch_size=3, batch_method="shared_location", batch_params={"level": lv})
+    with pytest.raises(ValueError):
+        PickList(batch_size=3, batch_method="shared_location", batch_params={"level": "color"})
+
+
+def test_packing_phases_in_walker_mode(tmp_path):
+    from warehousesim.scenarios import HandlingStep
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    sc2 = sc.model_copy(deep=True)
+    sc2.pack_by_steps = True
+    sc2.times.pack_steps = [HandlingStep(name="Walk to pack", seconds=0, walk_to="PACK"), HandlingStep(name="Label", seconds=20, per_unit=5),
+                            HandlingStep(name="Seal", seconds=10), HandlingStep(name="To outbound", seconds=5, walk_to="OUT")]
+    ev2 = run(sc2)[0]
+    p = ev2[(ev2.event == "handling_step") & ev2["info"].str.startswith("pack|")]
+    n_packed = int((ev2.event == "packed").sum())
+    assert n_packed > 20 and len(p) == 4 * n_packed                                  # four phases per order
+    assert set(p["info"].str.split("|").str[1]) == {"Walk to pack", "Label", "Seal", "To outbound"}
+    sc3 = sc.model_copy(deep=True)
+    sc3.pack_by_steps = False
+    ev3 = run(sc3)[0]
+    assert ev3["info"].astype(str).str.startswith("pack|").sum() == 0                  # off = as before
+    lab = p[p["info"].str.contains("Label")]
+    assert lab.duration.mean() > 25                                                  # 20 s + 5 s per line
+    assert (ev2.event == "shipped").sum() > 0
+
+
+def test_player_workers_carry_role_and_shift(tmp_path):
+    from warehousesim.ui import player
+    sc, ev, wh = _walker_scenario(tmp_path, {"name": "pick_list", "batch_size": 1})
+    ws = player.build(ev, wh.layout, wh.t_end)["chunk"]["w"]
+    roles = {w["role"] for w in ws}
+    assert {"picker", "receiver"} <= roles
+    assert all(w["shift"] in ([6.0, 14.0], [14.0, 22.0]) for w in ws if w["role"] in ("picker", "receiver"))
+
+
+# ------------------------------------------------------------------ pallet rack (rows 13 / 14)
+def _pallet_scenario(storage="rack_only", replen="on_empty", **layout):
+    sc = Scenario.from_yaml("scenarios/plan.yaml")
+    sc.layout.pallet_rows = 2
+    for k_, v_ in layout.items():
+        setattr(sc.layout, k_, v_)
+    sc.forklifts = 1
+    sc.workload.days, sc.workload.orders, sc.workload.skus = 3, 400, 120
+    sc.initial_stock, sc.initial_fill = "random", 0.5
+    sc.strategies.storage, sc.strategies.replenishment = storage, replen
+    return sc
+
+
+def test_pallet_rows_layout():
+    lay = Layout(_pallet_scenario().layout)
+    pal = np.flatnonzero(lay.slot_area == "pallet")
+    assert len(pal) == 2 * 22 * 5 and lay.has_pallets and lay.plan_location_map_loaded
+    assert lay.slot_reserve[pal].all() and not lay.slot_hazmat[pal].any()
+    assert sorted(set(lay.slot_level[pal])) == [1, 2, 3, 4, 5]
+    assert {lay.names[lay.slot_node[s]][:3] for s in pal} == {"A13", "A14"}
+    assert lay.slot_sublocation_names[int(pal[0])] == f"{lay.names[lay.slot_node[pal[0]]]}-1"
+    # own walking axis W7 and the forklift station at the top, all connected
+    assert lay.FK is not None and lay.index["W7_1"] in range(len(lay.names))
+    assert np.isfinite(lay.D[lay.IN, lay.index["A14_22"]]) and lay.D[lay.IN, lay.FK] > 0
+    # the rows lie LEFT of the existing shelf columns (smaller x in the plan)
+    assert lay.visual_xy[lay.index["A13_1"]][0] < lay.visual_xy[lay.index["A12_1"]][0]
+    assert lay.visual_xy[lay.index["A14_1"]][0] < lay.visual_xy[lay.index["A13_1"]][0]
+    assert not Layout(Scenario.from_yaml("scenarios/plan.yaml").layout).has_pallets
+
+
+def test_pallet_rows_need_walker_only():
+    sc = _pallet_scenario()
+    sc.walker_only = False
+    with pytest.raises(ValueError):
+        Warehouse(sc, generate(sc.workload, sc.seed))
+
+
+@pytest.mark.parametrize("storage,replen", [("rack_only", "on_empty"), ("overflow", "min_fill"), ("abc", "scan"),
+                                           ("share", "abc_days"), ("pallet_size", "random"), ("fixed", "min_days"),
+                                           ("cover", "min_days"), ("shelf_only", "none")])
+def test_pallet_rack_strategies_run(storage, replen):
+    sc = _pallet_scenario(storage, replen)
+    ev, wh = run(sc, generate(sc.workload, sc.seed))
+    lay = wh.layout
+    held = {slot: [s for s, d in wh.inv.sku_slots.items() if slot in d] for slot in wh.inv.slot_sku}
+    assert all(len(v) <= 1 for v in held.values())                        # one article per place, rack included
+    assert (wh.inv.free >= -1e-6).all() and (wh.inv.free <= lay.slot_vol + 1e-6).all()
+    pal_stock = [s for s in held if lay.slot_area[s] == "pallet"]
+    if storage == "shelf_only":
+        assert not pal_stock and not (ev.event == "rack_pick").any()
+    else:
+        assert pal_stock
+    # forklift tasks exist only when pallets are moved; walkers (receivers) do them
+    rec = ev[(ev.event == "task_start") & (ev["info"] == "putaway")]
+    assert rec.worker.str.startswith("receiver").all()
+
+
+def test_pickers_take_cartons_from_the_rack_and_receivers_replenish():
+    sc = _pallet_scenario("rack_only", "on_empty")
+    ev, wh = run(sc, generate(sc.workload, sc.seed))
+    rp = ev[ev.event == "rack_pick"]
+    assert len(rp) and rp.worker.str.startswith("picker").all() and rp["info"].str.startswith("level").all()
+    assert (ev.event == "replenished").sum() > 0
+    rep = ev[(ev.event == "task_start") & (ev["info"] == "replenish")]
+    assert rep.worker.str.startswith("receiver").all()
+    visited_fk = set(ev[ev.event == "move"].node_to) | set(ev[ev.event == "move"].node)
+    assert "FK" in visited_fk                                             # the forklift is fetched from its station
+    sc2 = _pallet_scenario("rack_only", "on_empty")
+    sc2.pick_from_rack = False
+    ev2, _ = run(sc2, generate(sc2.workload, sc2.seed))
+    assert not (ev2.event == "rack_pick").any()
+
+
+def test_player_data_with_pallet_rack():
+    from warehousesim.ui.player import PlayerBuilder
+    sc = _pallet_scenario("rack_only", "on_empty")
+    ev, wh = run(sc, generate(sc.workload, sc.seed))
+    pb = PlayerBuilder(wh.layout)
+    static = pb.static(100.0)
+    assert any(z["n"] == "FK" for z in static["zones"]) and len(static["slotRect"]) == wh.layout.n_slots
+    assert all(r >= 0 for s, r in enumerate(static["slotRect"]) if wh.layout.slot_area[s] == "pallet")
+    assert pb.chunk(ev)["w"]
+
+
+def test_plan_pallets_scenario_file_loads_and_runs():
+    sc = Scenario.from_yaml("scenarios/plan_pallets.yaml")
+    assert sc.layout.pallet_rows == 8 and sc.walker_only and sc.strategies.storage == "fixed_place"
+    sc.workload.days, sc.workload.orders, sc.workload.skus = 3, 300, 120
+    ev, wh = run(sc, generate(sc.workload, sc.seed))
+    assert (ev.event == "stored").any() and wh.layout.has_pallets
+
+
+def test_eight_pallet_rows_four_aisles():
+    from warehousesim.model.layout import Layout
+    sc = Scenario.from_yaml("scenarios/plan_pallets.yaml")
+    L = Layout(sc.layout)
+    assert (L.slot_area == "pallet").sum() == 8 * 22 * 5 and L.plan_location_map_loaded
+    for r in range(13, 21):
+        assert f"A{r}_1" in L.index and f"A{r}_22" in L.index
+    assert all(f"W{a}_1" in L.index for a in (7, 8, 9, 10))
+    assert L.D[L.index["FK"], L.index["A20_22"]] < 1e6
+
+
+def _truck_sc(**ib):
+    sc = Scenario.from_yaml("scenarios/plan_pallets.yaml")
+    sc.workload.days, sc.workload.orders, sc.workload.skus = 3, 300, 120
+    sc.inbound.trucks = True
+    for k, v in ib.items():
+        setattr(sc.inbound, k, v)
+    return sc
+
+
+def test_trucks_are_unloaded_pallet_by_pallet():
+    from warehousesim.data.trucks import build_trucks
+    sc = _truck_sc(buffer_pallets=2)
+    wl = generate(sc.workload, sc.seed)
+    ev, wh = run(sc, wl)
+    plan = build_trucks(sc, wl, dict(zip(wl.skus.sku, wl.skus.unit_volume)))
+    assert len(plan) > 0
+    assert (ev.event == "truck_arrived").sum() == (ev.event == "truck_departed").sum() == len(plan)
+    assert (ev.event == "pallet_unloaded").sum() == sum(len(t["pallets"]) for t in plan)
+    assert wh.inbound_buf.level == 0                          # every pallet left the inbound area again
+    st_ = ev[(ev.event == "handling_step") & ev["info"].str.startswith("unload|", na=False)]
+    assert len(st_) > 0 and ev.event.eq("rack_full").sum() >= 0
+    assert (ev.event == "depalletized").sum() > 0
+    assert ev[(ev.event == "handling_step") & ev["info"].str.startswith("depal|", na=False)].shape[0] > 0
+
+
+def test_small_inbound_area_makes_trucks_wait_and_off_means_no_trucks():
+    ev, _ = run(*(lambda sc: (sc, generate(sc.workload, sc.seed)))(_truck_sc(buffer_pallets=1)))
+    assert (ev.event == "truck_arrived").sum() == (ev.event == "truck_departed").sum() > 0
+    sc = _truck_sc()
+    sc.inbound.trucks = False
+    ev2, _ = run(sc, generate(sc.workload, sc.seed))
+    assert not ev2.event.isin(["truck_arrived", "pallet_unloaded"]).any() and (ev2.event == "stored").any()
+
+
+def test_truck_list_and_file_sources():
+    from warehousesim.scenarios import Truck, TruckLine
+    sc = _truck_sc(source="list", truck_list=[Truck(id="X1", day=0, hour=8, lines=[TruckLine(sku="SKU00001", pallets=2),
+                                                                                    TruckLine(sku="SKU00002", pallets=1, units_per_pallet=30)])])
+    ev, _ = run(sc, generate(sc.workload, sc.seed))
+    assert (ev.event == "pallet_unloaded").sum() == 3
+    sc = _truck_sc(source="list", truck_list=[Truck(id="X", lines=[TruckLine(sku="NOPE")])])
+    with pytest.raises(ValueError, match="unknown articles"):
+        run(sc, generate(sc.workload, sc.seed))
+    sc = _truck_sc(source="file", truck_file="scenarios/trucks_dummy.csv")
+    ev, _ = run(sc, generate(sc.workload, sc.seed))
+    assert (ev.event == "truck_departed").sum() > 0
+
+
+def test_player_data_with_trucks():
+    sc = _truck_sc()
+    ev, wh = run(sc, generate(sc.workload, sc.seed))
+    from warehousesim.ui.player import PlayerBuilder
+    pb = PlayerBuilder(wh.layout)
+    assert pb.chunk(ev.head(4000))["w"]
+
+
+def test_fixed_place_storage_strategy():
+    sc = _pallet_scenario("fixed_place", "min_fill")
+    wl = generate(sc.workload, sc.seed)
+    ev, wh = run(sc, wl)
+    fx = set(k for k, v in wh.putaway_mode.items() if v == "fixed")
+    assert fx and wh.fixed_slot
+    st_ = ev[ev.event == "stored"].dropna(subset=["sku"])
+    rack_skus = {sk for sk, sl in zip(st_.sku, st_.slot) if wh.layout.slot_area[int(sl)] == "pallet"}
+    assert rack_skus and any(k not in wh.fixed_slot for k in rack_skus)      # articles without a fixed place go to the rack
+    assert (ev.event == "depalletized").sum() > 0
+
+
+def test_fixed_place_split_depalletizes_what_fits_and_racks_the_rest():
+    sc = _pallet_scenario("fixed_place_split", "min_fill")
+    wl = generate(sc.workload, sc.seed)
+    ev, wh = run(sc, wl)
+    keys = ev[ev.event == "depalletized"]["info"].dropna().astype(str)
+    assert keys.str.endswith(".s").sum() > 0                      # split deliveries: the Shelf part
+    assert (ev.event == "stored").sum() > 0
+    ev2, _ = run(_pallet_scenario("fixed_place", "min_fill"), wl)
+    assert not ev2[ev2.event == "depalletized"]["info"].dropna().astype(str).str.endswith(".s").any()
+
+
+def test_flowchart_spec_shows_every_decision_and_the_time_phases():
+    from warehousesim.ui.flowchart import flow_html, flow_spec
+    ch = {"storage": ["fixed_place"], "putaway": ["nearest"], "replenishment": ["min_fill"], "routing": ["s_shape"], "dispatching": ["fifo"]}
+    for sc in (Scenario.from_yaml("scenarios/plan_pallets.yaml"), Scenario.from_yaml("scenarios/plan.yaml")):
+        spec = flow_spec(sc, ch, ["fcfs size 1"], 1)
+        ids = {c["id"] for c in spec["cards"]}
+        assert {"storage", "putaway", "replen", "release", "routing", "dispatch", "depal", "pick", "pack"} <= ids
+        assert all(a["a"] in ids and a["b"] in ids for a in spec["arrows"])
+        assert next(c for c in spec["cards"] if c["id"] == "depal")["lines"]          # the phases are listed
+        assert "SPEC" in flow_html(spec)
+    on, off = flow_spec(Scenario.from_yaml("scenarios/plan_pallets.yaml"), ch, [], 1), flow_spec(Scenario.from_yaml("scenarios/plan.yaml"), ch, [], 1)
+    assert "unload" in {c["id"] for c in on["cards"]} and "unload" not in {c["id"] for c in off["cards"]}
+    assert next(c for c in off["cards"] if c["id"] == "storage")["dim"] and not next(c for c in on["cards"] if c["id"] == "storage")["dim"]
+
+
+def test_deadline_classes_and_order_panel_data():
+    from warehousesim.data.synthetic import SyntheticConfig, generate
+    base = generate(SyntheticConfig(days=3, orders=300, skus=200), seed=3)
+    cfg = SyntheticConfig(days=3, orders=300, skus=200, urgent_share=0.3, relaxed_share=0.3, relaxed_days=2)
+    wl = generate(cfg, seed=3)
+    o = wl.orders[wl.orders.kind == "customer"].groupby("order_id").agg(ts=("ts", "first"), due=("due_ts", "first"))
+    b = base.orders.groupby("order_id").agg(due=("due_ts", "first"))
+    diff = (o.due - b.due.reindex(o.index)).round()
+    assert (diff == 2 * 86400).sum() > 20                      # relaxed orders: two days later
+    assert (o.due >= o.ts).all()
+    # off by default: unchanged data
+    assert SyntheticConfig().urgent_share == 0 and SyntheticConfig().relaxed_share == 0
+
+
+def test_player_chunk_has_order_life_cycle_with_picker():
+    sc = _truck_sc()
+    sc.workload.urgent_share = 0.3
+    ev, wh = run(sc, generate(sc.workload, sc.seed))
+    from warehousesim.ui.player import PlayerBuilder
+    o = PlayerBuilder(wh.layout).chunk(ev)["ord"]
+    assert o["a"] and o["r"] and o["p"] and o["k"] and o["q"]
+    assert all(len(a) == 5 and a[2] >= a[1] - 1 and a[4] and a[4][0][1] >= 1 for a in o["a"])
+    assert o["p"][0][2]  # worker id of the picker

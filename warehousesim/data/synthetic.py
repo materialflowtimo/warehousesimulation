@@ -27,7 +27,30 @@ class SyntheticConfig(BaseModel):
     racking_share: float = 0.12         # share of SKUs delivered on pallets that are NOT depalletized (-> Racking)
     production_share: float = 0.15      # share of orders that are internal production orders (Gitterbox)
     production_lead_h: float = 8.0      # production orders are due this long after arrival
+    # deadline classes of customer orders (own random stream; 0 = off, every order ships at the next cut-off):
+    # urgent orders are due TODAY at the cut-off (at the latest `urgent_min_lead_h` after arrival), relaxed ones
+    # are due `relaxed_days` days after the normal date
+    urgent_share: float = 0.0
+    urgent_min_lead_h: float = 2.0
+    relaxed_share: float = 0.0
+    relaxed_days: int = 2
     production_qty_mean: float = 4.0    # production orders ask for more units per line
+    # article handling at the shelf: direct (take it, label is on) | unpack (take out of the carton, label is on)
+    # | repack (take out of the carton, repack and relabel, e.g. screws); the rest of the SKUs are "direct"
+    unpack_share: float = 0.15
+    # storage policy per article: "fixed" = the article has ONE storage place it must go to (see fixed_location in
+    # the article table; unassigned fixed articles get a place near packing by turnover) | "chaotic" = any free place
+    fixed_share: float = 0.0
+    repack_share: float = 0.10
+    # order structure (customer orders): lines per order and units per line (the line's SKU is always the same article)
+    lines_min: int = 1
+    lines_max: int = 20
+    lines_mean: float = 2.5             # mean lines per order (truncated Poisson); with lines_dist "uniform" ignored
+    lines_dist: str = "poisson"         # poisson | uniform
+    qty_min: int = 1
+    qty_max: int = 50
+    qty_mean: float = 2.2               # mean units per line (truncated Poisson); with qty_dist "uniform" ignored
+    qty_dist: str = "poisson"           # poisson | uniform
 
 
 @dataclass
@@ -67,6 +90,32 @@ def apply_surge(wl: Workload, day: int, factor: float, seed: int = 1) -> Workloa
     return Workload(wl.skus, wl.initial_stock, wl.deliveries, orders, wl.returns, wl.horizon)
 
 
+def _draw(rng, dist: str, lo: int, hi: int, mean: float) -> int:
+    """One integer in [lo, hi]: truncated Poisson (lo + Poisson(mean - lo)) or uniform."""
+    if lo < 1 or hi < lo:
+        raise ValueError(f"invalid range {lo}..{hi}")
+    if dist == "uniform":
+        return int(rng.integers(lo, hi + 1))
+    if dist != "poisson":
+        raise ValueError(f"unknown distribution '{dist}' (poisson | uniform)")
+    return int(min(hi, lo + rng.poisson(max(0.0, mean - lo))))
+
+
+HANDLING = ("direct", "unpack", "repack")
+
+
+def _handling(seed: int, n: int, cfg: SyntheticConfig) -> np.ndarray:
+    """Handling type per article; own random stream so that all other generated data stays unchanged."""
+    u = np.random.default_rng(seed + 11).random(n)
+    return np.where(u < cfg.repack_share, "repack", np.where(u < cfg.repack_share + cfg.unpack_share, "unpack", "direct"))
+
+
+def _putaway_mode(seed: int, n: int, cfg: SyntheticConfig) -> np.ndarray:
+    """fixed | chaotic per article (own random stream)."""
+    u = np.random.default_rng(seed + 13).random(n)
+    return np.where(u < cfg.fixed_share, "fixed", "chaotic")
+
+
 def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     rng = np.random.default_rng(seed)
     n = cfg.skus
@@ -101,15 +150,22 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     tod = ts - day_of * DAY
     due = np.where(tod <= cutoff - cfg.order_before_cutoff_h * 3600,
                    day_of * DAY + cutoff, (day_of + 1) * DAY + cutoff)
+    if cfg.urgent_share > 0 or cfg.relaxed_share > 0:
+        u = np.random.default_rng(seed + 17).random(cfg.orders)
+        urgent = u < cfg.urgent_share
+        relaxed = (u >= cfg.urgent_share) & (u < cfg.urgent_share + cfg.relaxed_share)
+        due = np.where(urgent, np.maximum(day_of * DAY + cutoff, ts + cfg.urgent_min_lead_h * 3600), due)
+        due = np.where(relaxed, due + cfg.relaxed_days * DAY, due)
     due = np.where(production, ts + cfg.production_lead_h * 3600, due)
 
     rows = []
     for i in range(cfg.orders):
-        k = int(min(8, 1 + rng.poisson(1.5)))
+        k = _draw(rng, cfg.lines_dist, cfg.lines_min, cfg.lines_max, cfg.lines_mean)
         kind = "production" if production[i] else "customer"
         picks = rng.choice(n, k, replace=False, p=pop)
         for s in picks:
-            q = int(1 + rng.poisson(cfg.production_qty_mean if production[i] else 1.2))
+            q = (int(1 + rng.poisson(cfg.production_qty_mean)) if production[i]
+                 else _draw(rng, cfg.qty_dist, cfg.qty_min, cfg.qty_max, cfg.qty_mean))
             q = max(1, min(q, int(cfg.max_hu_volume // uv[s])))
             rows.append((f"O{i:06d}", ts[i], due[i], sku_ids[s], q, kind))
     orders = pd.DataFrame(rows, columns=["order_id", "ts", "due_ts", "sku", "qty", "kind"])
@@ -121,7 +177,9 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     skus = pd.DataFrame({"sku": sku_ids, "unit_volume": uv, "abc": abc,
                          "hazmat": (np.random.default_rng(seed + 7).random(n) < 0.03) & ~oversize & ~racking & (uv < 60),
                          "length_cm": dl.round(1), "width_cm": dw.round(1), "height_cm": dh.round(1),
-                         "oversize": oversize, "weight_kg": weight, "racking": racking})
+                         "oversize": oversize, "weight_kg": weight, "racking": racking,
+                         "handling": _handling(seed, n, cfg),
+                         "putaway_mode": _putaway_mode(seed, n, cfg), "fixed_location": ""})
 
     init = np.ceil(per_day * cfg.initial_cover_days).astype(int)
     init[demand.values == 0] = 0
@@ -129,7 +187,7 @@ def generate(cfg: SyntheticConfig, seed: int = 1) -> Workload:
     initial_stock = initial_stock[initial_stock.qty > 0].reset_index(drop=True)
 
     # inbound: weekly replenishment per sku, chunked into handling units, weekdays 06-14
-    drows, did = [], 0
+    drows = []
     uvmap = dict(zip(sku_ids, uv))
     delivered: dict[str, int] = {}
     for w in range(int(np.ceil(cfg.days / 7))):

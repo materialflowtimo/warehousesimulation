@@ -14,7 +14,7 @@ class _Fit(PutawayStrategy):
         enough = sim.inv.free >= hu["volume"] - 1e-9
         compatible = sim.inv.compatible_mask(sku)
         idx = np.flatnonzero(enough & compatible & sim.slot_ok(sku, tier))
-        if idx.size == 0 and not hu.get("strict") and sim.area[sku] == "shelf":
+        if idx.size == 0 and not hu.get("strict") and sim.area[sku] == "shelf" and not sim.has_pallets:
             idx = np.flatnonzero(enough & compatible & sim.slot_ok(sku, "forward" if tier == "reserve" else "reserve"))
         if idx.size == 0:
             return idx, None
@@ -132,3 +132,79 @@ class FullTurnover(_Fit):
 class FullTurnoverDynamic(FullTurnover):
     """Same, but the ranking only uses picks that already happened (refreshed hourly)."""
     dynamic = True
+
+
+@register("putaway", "fill_existing")
+class FillExisting(_Fit):
+    """Consolidate: if the SKU already lies somewhere and that place still has room, add it there (closest such place
+    to the source); otherwise use the `fallback` strategy (default: random place)."""
+    def __init__(self, fallback="random"):
+        from .base import make
+        self.fallback = make("putaway", fallback)
+
+    def choose(self, sim, hu):
+        idx, waste = self._cands(sim, hu)
+        if idx.size == 0:
+            return None
+        own = np.array([int(i) in sim.inv.sku_slots.get(hu["sku"], {}) for i in idx])
+        if own.any():
+            nodes = sim.layout.slot_node[idx[own]]
+            return int(idx[own][np.argmin(sim.layout.D[hu["src"], nodes] + waste[own])])
+        return self.fallback.choose(sim, hu)
+
+
+@register("putaway", "best_fit")
+class BestFit(_Fit):
+    """Snuggest place first: the least free room left after storing (keeps big places for big goods, fewer
+    half-empty places); ties by distance to the source."""
+    def choose(self, sim, hu):
+        idx, waste = self._cands(sim, hu)
+        if idx.size == 0:
+            return None
+        return int(idx[np.argmin(waste * 1000.0 + sim.layout.D[hu["src"], sim.layout.slot_node[idx]])])
+
+
+@register("putaway", "balance_aisles")
+class BalanceAisles(_Fit):
+    """Spread the stock: store in the aisle with the lowest fill level (less congestion, picks spread over the
+    aisles); inside it the place nearest to the source."""
+    def choose(self, sim, hu):
+        idx, waste = self._cands(sim, hu)
+        if idx.size == 0:
+            return None
+        lay = sim.layout
+        aisle = lay.aisle_of[lay.slot_node]
+        n = int(aisle.max()) + 1
+        ok = aisle >= 0
+        vol = np.bincount(aisle[ok], weights=lay.slot_vol[ok], minlength=n)
+        free = np.bincount(aisle[ok], weights=sim.inv.free[ok], minlength=n)
+        fill = np.where(vol > 0, 1.0 - free / np.maximum(vol, 1e-9), 1.0)
+        a = aisle[lay.slot_node[idx]]
+        key = np.where(a >= 0, fill[np.maximum(a, 0)], 1.0)
+        best = idx[key <= key.min() + 1e-9]
+        return int(best[np.argmin(lay.D[hu["src"], lay.slot_node[best]])])
+
+
+@register("putaway", "nearest_to_pack")
+class NearestToPack(_Fit):
+    """Every SKU into the free place closest to the packing area (short picks, long putaway trips)."""
+    def choose(self, sim, hu):
+        idx, waste = self._cands(sim, hu)
+        if idx.size == 0:
+            return None
+        lay = sim.layout
+        return int(idx[np.argmin(lay.D[lay.PACK, lay.slot_node[idx]] + waste)])
+
+
+@register("putaway", "heavy_near_pack")
+class HeavyNearPack(_Fit):
+    """Heavy units (>= heavy_kg) to the places closest to packing (short carrying distance); everything else
+    nearest to the source."""
+    def choose(self, sim, hu):
+        idx, waste = self._cands(sim, hu)
+        if idx.size == 0:
+            return None
+        lay = sim.layout
+        nodes = lay.slot_node[idx]
+        heavy = bool(sim.heavy.get(hu["sku"]))
+        return int(idx[np.argmin((lay.D[lay.PACK, nodes] if heavy else lay.D[hu["src"], nodes]) + waste)])

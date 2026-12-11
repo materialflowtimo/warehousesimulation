@@ -18,6 +18,7 @@ class Inventory:
         self.overflow: dict[str, int] = defaultdict(int)
         self.pending_sku: dict[int, str] = {}
         self.slot_sku: dict[int, str] = {}
+        self.fixed_for: dict[int, str] = {}                              # slot -> the one SKU that owns it (fixed place)
 
     def claim_space(self, slot: int, volume: float, sku: str | None = None) -> None:
         if sku is not None:
@@ -35,6 +36,9 @@ class Inventory:
                 m[slot] = False
         for slot, other in self.pending_sku.items():
             m[slot] = other == sku
+        for slot, owner in self.fixed_for.items():                       # a fixed place is closed to other SKUs
+            if owner != sku:
+                m[slot] = False
         return m
 
     def sublocation_name(self, slot: int) -> str | None:
@@ -44,6 +48,9 @@ class Inventory:
 
     def slot_accepts(self, slot: int, sku: str) -> bool:
         """A slot may contain or be reserved for only one SKU."""
+        owner = self.fixed_for.get(slot)
+        if owner is not None and owner != sku:
+            return False
         reserved_sku = self.pending_sku.get(slot)
         if reserved_sku is not None:
             return reserved_sku == sku
@@ -71,10 +78,12 @@ class Inventory:
             self.slot_sku.pop(slot, None)
         self.free[slot] = min(self.layout.slot_vol[slot], self.free[slot] + qty * self.uv[sku])
 
-    def allocate(self, sku: str, qty: int, ref_node: int) -> list[tuple[int, int]]:
-        """Reserve up to qty from slots nearest to ref_node. Returns [(slot, qty)]."""
+    def allocate(self, sku: str, qty: int, ref_node: int, allow_pallet: bool = True) -> list[tuple[int, int]]:
+        """Reserve up to qty from slots nearest to ref_node. Returns [(slot, qty)]. `allow_pallet` False: the pallet
+        rack is not picked from (only replenished from)."""
         lay = self.layout
-        cands = sorted(self.sku_slots.get(sku, {}).items(),   # forward slots first, then nearest
+        cands = sorted(((s, q) for s, q in self.sku_slots.get(sku, {}).items()   # forward slots first, then nearest
+                        if allow_pallet or lay.slot_area[s] != "pallet"),
                        key=lambda kv: (bool(lay.slot_reserve[kv[0]]), lay.D[ref_node, lay.slot_node[kv[0]]]))
         out, need = [], qty
         for slot, have in cands:

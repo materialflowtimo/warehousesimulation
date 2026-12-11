@@ -73,7 +73,6 @@ def build(outdir: str):
           for k in ["pick", "putaway", "pack", "return_check"] if k in q}
 
     frames, wids, storage = frames_for(ev, wh, day=8, start_h=9.0, minutes=90, step=30)
-    snodes = [[round(float(lay.xy[i, 1]), 1), round(float(lay.xy[i, 0]), 1)] for i in storage]
     nodes = [[round(float(lay.xy[i, 1]), 1), round(float(lay.xy[i, 0]), 1), lay.names[i], lay.meta[lay.names[i]]["zone"]]
              for i in range(len(lay.names))]
     edges_xy = [[round(float(lay.xy[lay.index[a], 1]), 1), round(float(lay.xy[lay.index[a], 0]), 1),

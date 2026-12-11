@@ -53,7 +53,6 @@ def validate(real, ev: pd.DataFrame, tol: float = 0.15) -> Validation:
     add("lead time mean [h]", r_lead.mean(), s_lead.mean())
     for q in (0.5, 0.9, 0.95):
         add(f"lead time P{int(q*100)} [h]", r_lead.quantile(q), s_lead.quantile(q))
-    r_on = (both.shipped <= ro.loc[both.index].get("due", both.shipped + 1)).mean() if "due" in ro else np.nan
     days = int(np.ceil(max(both.shipped.max(), both.sim_shipped.max()) / DAY))
     dr, ds = _daily(both.arrived, both.shipped, days), _daily(both.arrived, both.sim_shipped, days)
     daily = pd.DataFrame(dict(day=dr.day, real_shipped=dr.shipped, sim_shipped=ds.shipped,

@@ -1,12 +1,25 @@
 # Gebäudeplan: 12 Regalspalten (A1..A12) = 6 Wegachsen (W1..W6) x 22 Zeilen; Koordinaten aus assets/shelf_locations.json.
-# Racking = die ersten 2 Wegachsen (Regalspalten 1-4), letzte Wegachse = Gefahrgut.
+# Nur Walker: Wareneingang-Walker lagern von IN ins Shelf ein, Warenausgang-Walker picken Einzelartikel (kein Stapler,
+# kein Racking, kein Packschritt). Produktionsaufträge: Walker picken in Gitterboxen und schieben sie zur Produktion
+# (Skill "deliver"). Letzte Wegachse = Gefahrgut. Regalfächer (Compartments) siehe Kalibrier-Tool.
 extends: baseline.yaml
 name: plan
+walker_only: true
+pack_by_steps: true   # the picker packs the order after the drop, in the phases times.pack_steps
 layout:
   building_plan: true
+  compartment_slots: true   # one storage slot (one SKU) per compartment of the shelf node type
   aisles: 12
   positions: 22
-  racking_aisles: 2
+  racking_aisles: 0
   hazmat_aisles: 1
-  oversize_nodes: 8
-workload: {skus: 1200}
+  oversize_nodes: 0
+workload: {skus: 1200, racking_share: 0.0, oversize_share: 0.0, production_share: 0.15, fixed_share: 0.25}
+workers:
+- {role: picker, count: 3, skills: [pick, deliver, return_check], speed: 1.2, start: PACK, shift: [6.0, 14.0]}
+- {role: picker, count: 3, skills: [pick, deliver, return_check], speed: 1.2, start: PACK, shift: [14.0, 22.0]}
+- {role: receiver, count: 1, skills: [depalletize, putaway_shelf], speed: 1.2, start: IN, shift: [6.0, 14.0]}
+- {role: receiver, count: 1, skills: [depalletize, putaway_shelf], speed: 1.2, start: IN, shift: [14.0, 22.0]}
+strategies:
+  dispatching: fifo          # first come, first served
+  release: {name: pick_list, batch_size: 1, batch_method: fcfs, sort: fcfs, max_wait_min: 30, release_times: [], cart_volume: 0}

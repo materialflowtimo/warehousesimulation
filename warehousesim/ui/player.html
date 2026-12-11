@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;height:100%;font:13px/1.35 "Source Sans Pro",Arial,sans-serif;color:#262730;background:#fff}
+  #app{display:flex;flex-direction:column;height:__HEIGHT__px}
+  .bar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:4px 2px}
+  button,select,input{font:inherit}
+  button{border:1px solid #c9ccd1;background:#f6f7f9;border-radius:6px;padding:3px 9px;cursor:pointer}
+  button:hover{background:#eceef2} button.on{background:#ff4b4b;color:#fff;border-color:#ff4b4b}
+  #time{font-weight:600;min-width:150px} #slider{flex:1;min-width:260px}
+  #main{display:flex;flex-direction:column;flex:1;min-height:0;gap:6px}
+  #wrap{position:relative;flex:1;min-height:0;border:1px solid #e3e5e8;border-radius:6px;overflow:hidden}
+  #ords{flex:none;height:210px;display:grid;grid-template-columns:repeat(4,1fr);gap:6px;font-size:12px}
+  .oc{border:1px solid #e3e5e8;border-radius:6px;overflow:auto;padding:4px 8px;min-width:0}
+  .oc h4{margin:0 0 3px;font-size:12.5px;position:sticky;top:0;background:#fff;padding:2px 0}
+  .oc h4 span{font-weight:400;color:#777}
+  .oc .o{display:flex;gap:6px;padding:2px 0;border-top:1px solid #eef0f2;align-items:baseline}
+  .oc .id{font-weight:600;min-width:56px} .oc .st{flex:1;color:#1a7f37;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .oc .o{cursor:pointer} .oc .o:hover{background:#f4f6f8} .oc .ln{display:block;padding:1px 0 3px 12px;color:#444;white-space:normal;border-top:0}
+  .oc .ln b{font-weight:600} .oc .ln .w{color:#777} .oc .tg{color:#999;width:9px}
+  .oc .dl{white-space:nowrap;color:#555} .oc .late .dl{color:#d93025;font-weight:600} .oc i{color:#999}
+  #fcard{position:absolute;left:8px;top:8px;pointer-events:none;background:rgba(255,255,255,.94);border:1px solid #c9ccd1;
+       border-radius:6px;padding:5px 9px;font-size:12px;display:none;max-width:340px;box-shadow:0 1px 4px rgba(0,0,0,.15)}
+  #tip{position:absolute;pointer-events:none;background:rgba(30,32,40,.92);color:#fff;padding:5px 8px;border-radius:5px;
+       font-size:12px;display:none;max-width:320px;white-space:nowrap}
+  .leg{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:#555;padding:3px 2px}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:-1px}
+  .sq{border-radius:2px}
+  .mode{margin-left:auto;font-size:12px;color:#777}
+</style></head>
+<body><div id="app">
+  <div class="bar">
+    <button id="play">▶ Play</button>
+    <button id="next" title="Jump to the next task of the followed worker (or the first worker)">⏭ next task</button>
+    <span id="speeds"></span>
+    <label>Day <input id="day" type="number" min="0" value="0" style="width:52px"></label>
+    <label>Hour <input id="hour" type="number" min="0" max="23.99" step="0.25" value="8" style="width:58px"></label>
+    <button id="go">Go</button>
+    <label>Follow <select id="follow"><option value="">–</option></select></label>
+    <label><input id="comp" type="checkbox" checked> compartments</label>
+    <span id="mode" class="mode"></span>
+  </div>
+  <div class="bar"><span id="time"></span><input id="slider" type="range" min="0" max="1" step="1" value="0"></div>
+  <div id="main"><div id="wrap"><canvas id="cv"></canvas><div id="tip"></div><div id="fcard"></div></div>
+    <div id="ords"></div></div>
+  <div class="leg" id="leg"></div>
+</div>
+<script>
+const D = __DATA__;                 // static part (plan, graph, compartments)
+const CHUNK0 = __CHUNK__;           // recorded run: all movement data; live view: null (chunks arrive by polling)
+const LIVE = __LIVE__;              // live view: {base: url of the live session}, else null
+const ORD = new Map();             // order id -> {a, due, kind, r, p, pw, k, x, s, c}; ORDL = arrival order
+const ORDL = [];
+D.workers = []; D.paths = []; D.kinds = []; D.infos = []; D.skus = []; D.fill = {t: [], slot: [], sku: [], dq: [], dv: []};
+const $ = id => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d"), wrap = $("wrap"), tip = $("tip");
+const BINS = ["#ececec", "#fed976", "#fd8d3c", "#e31a1c", "#800026"];
+let dpr = window.devicePixelRatio || 1, VW = 0, VH = 0;
+let view = {s: 1, x: 0, y: 0};
+let T = 0, playing = false, speed = 10, follow = "", last = 0;
+let nSlots = 0, nR = 0, nL = 0, locRects_ = [], locSlots = [], rectSlots = [], vol = new Float64Array(0), sq = [];
+
+// ---------- helpers
+function bs(arr, t) { let lo = 0, hi = arr.length - 1, r = -1; while (lo <= hi) { const m = (lo + hi) >> 1; if (arr[m] <= t) { r = m; lo = m + 1; } else hi = m - 1; } return r; }
+const P = [], WM = {};
+function resetData(st) {                      // a new run starts (live queue): forget the old one
+  if (st) Object.assign(D, st);
+  D.workers.length = 0; for (const k in WM) delete WM[k]; P.length = 0;
+  D.kinds.length = 0; D.infos.length = 0; D.skus.length = 0; for (const k in D.fill) D.fill[k].length = 0;
+  ORD.clear(); ORDL.length = 0; ordT = -1; initStatic(); refreshFollow(); follow = ""; if (st) { fit(); buildLegend(); }
+}
+function pushAll(t, a) { for (let i = 0; i < a.length; i++) t.push(a[i]); }
+function applyChunk(c) {
+  if (!c) return;
+  for (const p of c.paths) P.push({pts: p.pts, cum: null, dest: p.d});
+  pushAll(D.kinds, c.kinds); pushAll(D.infos, c.infos); pushAll(D.skus, c.skus);
+  let added = false;
+  for (const w of c.w) {
+    let o = WM[w.id];
+    if (!o) { o = WM[w.id] = {id: w.id, role: w.role, shift: w.shift, home: w.home, mv: {ts: [], du: [], pid: []}, tk: {s: [], e: [], k: []}, sp: {ts: [], du: [], i: [], sk: [], q: []}}; D.workers.push(o); added = true; }
+    if (w.role && !o.role) { o.role = w.role; o.shift = w.shift; added = true; }
+    for (const g of ["mv", "tk", "sp"]) for (const k in w[g]) pushAll(o[g][k], w[g][k]);
+  }
+  if (added) { D.workers.sort((a, b) => a.id < b.id ? -1 : 1); refreshFollow(); }
+  for (const k in D.fill) pushAll(D.fill[k], c.fill[k]);
+  if (c.ord) applyOrders(c.ord);
+}
+function applyOrders(o) {
+  const get = id => { let x = ORD.get(id); if (!x) { x = {id}; ORD.set(id, x); ORDL.push(x); } return x; };
+  for (const [id, t, due, kind, lines] of o.a) Object.assign(get(id), {a: t, due, kind, lines: lines || []});
+  for (const [id, t] of o.r) get(id).r = t;
+  for (const [id, t, w] of o.p) { const x = get(id); if (x.p === undefined) { x.p = t; x.pw = w; } }
+  for (const [id, t, w] of o.q) { const x = get(id); if (x.q === undefined) { x.q = t; x.qw = w; } }
+  for (const [id, t] of o.k) get(id).k = t;
+  for (const [id, t] of o.x) get(id).x = t;
+  for (const [id, t] of o.s) get(id).s = t;
+  for (const [id, t] of o.c) get(id).c = t;
+}
+const has = (v, t) => v !== undefined && v <= t;
+const COLS = [["Waiting for picker", "released, or not yet released"], ["Being picked", ""], ["Waiting for packing", ""], ["Being packed", ""]];
+function orderState(x, t) {                    // column 0..3, null = not there (yet) or finished
+  if (!has(x.a, t) || has(x.c, t) || has(x.x, t) || has(x.s, t)) return null;
+  if (has(x.k, t)) return x.kind === "production" ? null : has(x.q, t) ? {col: 3, who: x.qw} : {col: 2};
+  if (has(x.p, t)) return {col: 1, who: x.pw};
+  return {col: 0, rel: has(x.r, t)};
+}
+function dueText(x, t) {
+  const hh = String(Math.floor(x.due % 86400 / 3600)).padStart(2, "0") + ":" + String(Math.floor(x.due % 3600 / 60)).padStart(2, "0");
+  const dd = Math.floor(x.due / 86400) - Math.floor(t / 86400);
+  return x.due < t ? {late: 1, txt: "overdue"} : {late: 0, txt: dd <= 0 ? "today " + hh : dd === 1 ? "tomorrow " + hh : "in " + dd + " days"};
+}
+let ordT = -1;
+const OPEN = new Set();                        // expanded orders (click on the order number)
+let skuIdx = new Map(), skuN = -1;
+function whereIs(sku) {                        // current storage places of an article: [[place, qty], ...], biggest first
+  if (skuN !== D.skus.length) { skuIdx = new Map(D.skus.map((n, i) => [n, i])); skuN = D.skus.length; }
+  const k = skuIdx.get(sku), by = new Map(); if (k === undefined) return [];
+  for (let s = 0; s < nSlots; s++) { const m = sq[s]; const q = m && m.get(k); if (q > 0) { const n = D.slotName[s].replace(/-\d+$/, ""); by.set(n, (by.get(n) || 0) + q); } }
+  return [...by].sort((a, b) => b[1] - a[1]);
+}
+function orderLines(x) {
+  return (x.lines || []).map(([sku, q]) => { const w = whereIs(sku), tot = w.reduce((a, b) => a + b[1], 0);
+    const places = w.slice(0, 4).map(([n, c]) => `${n} (${c})`).join(", ") + (w.length > 4 ? ` … +${w.length - 4}` : "");
+    return `<div class="o ln"><b>${sku}</b> × ${q} <span class="w">· in stock ${tot}: ${places || "nowhere"}</span></div>`; }).join("");
+}
+document.addEventListener("click", e => { const r = e.target.closest(".oc .o[data-id]"); if (!r) return;
+  const id = r.dataset.id; OPEN.has(id) ? OPEN.delete(id) : OPEN.add(id); ordT = -1; drawOrders(); });
+function drawOrders() {
+  if (Math.abs(T - ordT) < 1) return; ordT = T;
+  const cols = [[], [], [], []], sc = [...document.querySelectorAll(".oc")].map(e => e.scrollTop);
+  for (const x of ORDL) { const s = orderState(x, T); if (s) cols[s.col].push([x, s]); }
+  $("ords").innerHTML = cols.map((c, i) => {
+    c.sort((p, q) => p[0].due - q[0].due || p[0].a - q[0].a);
+    const rows = c.slice(0, 10).map(([x, s]) => { const d = dueText(x, T);
+      const st = s.who ? s.who : i === 0 ? (s.rel ? "released" : "not released") : "";
+      const open = OPEN.has(x.id);
+      return `<div class="o ${d.late ? "late" : ""}" data-id="${x.id}" title="Click: articles of the order and where they are stored"><span class="tg">${open ? "▾" : "▸"}</span><span class="id">${x.id}</span><span class="st">${st}</span><span class="dl">${d.txt}</span></div>${open ? orderLines(x) : ""}`; }).join("");
+    return `<div class="oc"><h4>${COLS[i][0]} <span>(${c.length})</span></h4>${rows || "<i>none</i>"}${c.length > 10 ? `<i>… ${c.length - 10} more</i>` : ""}</div>`;
+  }).join("");
+  document.querySelectorAll(".oc").forEach((e, i) => { e.scrollTop = sc[i] || 0; });
+}
+function cum(p) { if (!p.cum) { const c = [0]; for (let i = 2; i < p.pts.length; i += 2) c.push(c[c.length - 1] + Math.hypot(p.pts[i] - p.pts[i - 2], p.pts[i + 1] - p.pts[i - 1])); p.cum = c; } return p.cum; }
+function pos(w, t) {
+  const m = w.mv; if (!m.ts.length) return w.home;
+  const i = bs(m.ts, t), p0 = P[m.pid[Math.max(i, 0)]], n = p0.pts.length;
+  if (i < 0) return [p0.pts[0], p0.pts[1]];
+  if (t >= m.ts[i] + m.du[i] || m.du[i] <= 0) return [p0.pts[n - 2], p0.pts[n - 1]];
+  const c = cum(p0), tot = c[c.length - 1]; if (tot <= 0) return [p0.pts[0], p0.pts[1]];
+  const target = (t - m.ts[i]) / m.du[i] * tot; let k = bs(c, target); k = Math.min(k, c.length - 2);
+  const f = c[k + 1] > c[k] ? (target - c[k]) / (c[k + 1] - c[k]) : 0;
+  return [p0.pts[2 * k] + f * (p0.pts[2 * k + 2] - p0.pts[2 * k]), p0.pts[2 * k + 1] + f * (p0.pts[2 * k + 3] - p0.pts[2 * k + 1])];
+}
+function stateAt(w, t) { const tk = w.tk, i = bs(tk.s, t); return (i >= 0 && (i >= tk.e.length || tk.e[i] > t)) ? D.kinds[tk.k[i]] : "idle"; }
+function activity(w, t) {
+  const sp = w.sp;
+  if (sp.ts.length) { const i = bs(sp.ts, t);
+    if (i >= 0 && t < sp.ts[i] + sp.du[i]) { const [kind, name, nr] = D.infos[sp.i[i]].split("|");
+      return `<b>${w.id}</b>: ${kind} – ${name}<br>step ${nr}, ${sp.du[i].toFixed(0)} s (still ${(sp.ts[i] + sp.du[i] - t).toFixed(0)} s)<br>${D.skus[sp.sk[i]]} × ${sp.q[i]}`; } }
+  const st = stateAt(w, t); if (st === "idle") return `<b>${w.id}</b>: idle`;
+  const m = w.mv, i = bs(m.ts, t);
+  if (i >= 0 && t < m.ts[i] + m.du[i]) return `<b>${w.id}</b>: ${st} – walking to ${P[m.pid[i]].dest}`;
+  return `<b>${w.id}</b>: ${st} – at the shelf / working`;
+}
+const fmtTime = t => { const d = Math.floor(t / 86400), s = t - d * 86400, h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sc = Math.floor(s % 60);
+  return `Day ${d} · ${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(sc).padStart(2, "0")}`; };
+
+// ---------- stock (fill level and contents of the compartments)
+const F = D.fill; let fp = 0, fillT = -1;
+function fillTo(t) {
+  if (t < fillT) { vol.fill(0); sq.fill(null); fp = 0; }
+  while (fp < F.t.length && F.t[fp] <= t) {
+    const s = F.slot[fp]; vol[s] += F.dv[fp];
+    if (F.dq[fp] !== 0) { const m = sq[s] || (sq[s] = new Map()); const q = (m.get(F.sku[fp]) || 0) + F.dq[fp]; if (q <= 0) m.delete(F.sku[fp]); else m.set(F.sku[fp], q); }
+    fp++;
+  }
+  fillT = t;
+}
+function initStatic() {                       // derived lookup tables of the static part (also after a layout change)
+  nSlots = D.slotVol.length; nR = D.rectNames.length; vol = new Float64Array(nSlots); sq = new Array(nSlots).fill(null);
+  rectSlots = Array.from({length: nR}, () => []); D.slotRect.forEach((r, s) => { if (r >= 0) rectSlots[r].push(s); });
+  nL = D.locNames.length; locSlots = Array.from({length: nL}, () => []);
+  rectSlots.forEach((ss, r) => { for (const s of ss) locSlots[D.rectLoc[r]].push(s); });
+  fp = 0; fillT = -1;
+}
+initStatic();
+function rectFill(r) { let v = 0, c = 0; for (const s of rectSlots[r]) { v += Math.max(0, vol[s]); c += D.slotVol[s]; } return c > 0 ? Math.min(1, v / c) : 0; }
+function locFill(l) { let v = 0, c = 0; for (const s of locSlots[l]) { v += Math.max(0, vol[s]); c += D.slotVol[s]; } return c > 0 ? Math.min(1, v / c) : 0; }
+const binOf = f => f <= 0.0005 ? 0 : 1 + Math.min(3, Math.floor(f * 4));
+
+// ---------- view
+function fit() {
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  const add = (x, y) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); };
+  for (let i = 0; i < D.walking.length; i += 2) add(D.walking[i], D.walking[i + 1]);
+  for (let r = 0; r < D.rectNames.length; r++) { add(D.rects[4 * r], D.rects[4 * r + 1]); add(D.rects[4 * r] + D.rects[4 * r + 2], D.rects[4 * r + 1] + D.rects[4 * r + 3]); }
+  D.zones.forEach(z => add(z.p[0], z.p[1]));
+  if (x0 > x1) { x0 = 0; y0 = 0; x1 = 3370; y1 = 2384; }
+  const pad = 30, s = Math.min(VW / (x1 - x0 + 2 * pad), VH / (y1 - y0 + 2 * pad));
+  view = {s, x: VW / 2 - s * (x0 + x1) / 2, y: VH / 2 - s * (y0 + y1) / 2};
+}
+function resize() {
+  const r = wrap.getBoundingClientRect(); VW = r.width; VH = r.height;
+  cv.width = Math.round(VW * dpr); cv.height = Math.round(VH * dpr); if (!resize.done && VW > 10 && VH > 10) { fit(); resize.done = true; }          // first real size (the tab may start hidden)
+}
+const img = new Image(); if (D.plan) img.src = D.plan;
+
+// ---------- drawing
+let wpos = [];
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, VW, VH);
+  ctx.translate(view.x, view.y); ctx.scale(view.s, view.s);
+  const s = view.s;
+  if (D.plan && img.complete) { ctx.globalAlpha = 0.55; ctx.drawImage(img, 0, 0, 3370, 2384); ctx.globalAlpha = 1; }
+  ctx.lineWidth = 1 / s; ctx.strokeStyle = "#dadce0"; ctx.beginPath();
+  for (let i = 0; i < D.edges.length; i += 4) { ctx.moveTo(D.edges[i], D.edges[i + 1]); ctx.lineTo(D.edges[i + 2], D.edges[i + 3]); } ctx.stroke();
+  ctx.strokeStyle = "#1a73e8"; ctx.beginPath();
+  for (let i = 0; i < D.walking.length; i += 2) { ctx.moveTo(D.walking[i] + 2.5 / s, D.walking[i + 1]); ctx.arc(D.walking[i], D.walking[i + 1], 2.5 / s, 0, 6.3); } ctx.stroke();
+  fillTo(T);
+  const L = D.locRects, groups = [[], [], [], [], []];
+  if ($("comp").checked) {                                     // compartments, with the outline of each location on top
+    for (let r = 0; r < nR; r++) groups[binOf(rectFill(r))].push(r);
+    for (let b = 0; b < 5; b++) { ctx.fillStyle = BINS[b]; ctx.beginPath();
+      for (const r of groups[b]) ctx.rect(D.rects[4 * r], D.rects[4 * r + 1], D.rects[4 * r + 2], D.rects[4 * r + 3]); ctx.fill(); }
+    ctx.strokeStyle = "#c4c4c4"; ctx.lineWidth = 0.5 / s; ctx.beginPath();
+    for (let r = 0; r < nR; r++) ctx.rect(D.rects[4 * r], D.rects[4 * r + 1], D.rects[4 * r + 2], D.rects[4 * r + 3]); ctx.stroke();
+    ctx.strokeStyle = "#5f6368"; ctx.lineWidth = 1 / s; ctx.beginPath();
+    for (let l = 0; l < nL; l++) ctx.rect(L[4 * l], L[4 * l + 1], L[4 * l + 2], L[4 * l + 3]); ctx.stroke();
+  } else {                                                     // one rectangle per shelf location = summary of its compartments
+    for (let l = 0; l < nL; l++) groups[binOf(locFill(l))].push(l);
+    for (let b = 0; b < 5; b++) { ctx.fillStyle = BINS[b]; ctx.beginPath();
+      for (const l of groups[b]) ctx.rect(L[4 * l], L[4 * l + 1], L[4 * l + 2], L[4 * l + 3]); ctx.fill(); }
+    ctx.strokeStyle = "#5f6368"; ctx.lineWidth = 1 / s; ctx.beginPath();
+    for (let l = 0; l < nL; l++) ctx.rect(L[4 * l], L[4 * l + 1], L[4 * l + 2], L[4 * l + 3]); ctx.stroke();
+  }
+  ctx.font = `${12 / s}px sans-serif`; ctx.textAlign = "center";
+  for (const z of D.zones) { ctx.fillStyle = z.c; ctx.fillRect(z.p[0] - 8 / s, z.p[1] - 8 / s, 16 / s, 16 / s); ctx.fillStyle = "#333"; ctx.fillText(z.n, z.p[0], z.p[1] - 11 / s); }
+  wpos = D.workers.map(w => pos(w, T));
+  D.workers.forEach((w, i) => {
+    const st = stateAt(w, T), [x, y] = wpos[i];
+    ctx.beginPath(); ctx.arc(x, y, 6.5 / s, 0, 6.3); ctx.fillStyle = st === "idle" ? "#9aa0a6" : (D.kindColor[st] || "#000"); ctx.fill();
+    ctx.lineWidth = 1.5 / s; ctx.strokeStyle = w.id === follow ? "#000" : "#fff"; ctx.stroke();
+    ctx.fillStyle = "#222"; ctx.fillText(w.id, x, y + 17 / s);
+  });
+}
+
+// ---------- hover
+let mouse = null, hover = null, drag = null;
+function updateTip() {
+  if (!mouse) { tip.style.display = "none"; return; }
+  let html = null;
+  const wx = (mouse.x - view.x) / view.s, wy = (mouse.y - view.y) / view.s;
+  for (let i = 0; i < D.workers.length; i++) if (Math.hypot(wpos[i][0] - wx, wpos[i][1] - wy) * view.s < 16) { html = activity(D.workers[i], T); break; }
+  if (!html && !$("comp").checked) {
+    for (let l = 0; l < nL; l++) { const x = D.locRects[4 * l], y = D.locRects[4 * l + 1];
+      if (wx >= x && wx <= x + D.locRects[4 * l + 2] && wy >= y && wy <= y + D.locRects[4 * l + 3]) {
+        const m = new Map(); for (const s of locSlots[l]) if (sq[s]) for (const [k, q] of sq[s]) m.set(k, (m.get(k) || 0) + q);
+        const items = [...m].map(([k, q]) => `${D.skus[k]} · ${q} pcs`);
+        html = `<b>${D.locNames[l]}</b> (${locSlots[l].length} compartments): ${items.length ? items.slice(0, 12).join(", ") + (items.length > 12 ? ` … +${items.length - 12} more` : "") + " · " + Math.round(locFill(l) * 100) + " % full" : "empty"}`; break; } }
+  }
+  if (!html && $("comp").checked) {
+    for (let r = 0; r < nR; r++) { const x = D.rects[4 * r], y = D.rects[4 * r + 1];
+      if (wx >= x && wx <= x + D.rects[4 * r + 2] && wy >= y && wy <= y + D.rects[4 * r + 3]) {
+        const items = []; for (const s of rectSlots[r]) if (sq[s]) for (const [k, q] of sq[s]) items.push(`${D.skus[k]} · ${q} pcs`);
+        html = `<b>${D.rectNames[r]}</b>: ${items.length ? items.join(", ") + " · " + Math.round(rectFill(r) * 100) + " % full" : "empty"}`; break; } }
+  }
+  if (!html) { tip.style.display = "none"; return; }
+  tip.innerHTML = html; tip.style.display = "block";
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  tip.style.left = Math.min(mouse.x + 14, VW - tw - 4) + "px"; tip.style.top = Math.min(mouse.y + 14, VH - th - 4) + "px";
+}
+cv.addEventListener("mousemove", e => { const r = cv.getBoundingClientRect(); mouse = {x: e.clientX - r.left, y: e.clientY - r.top};
+  if (drag) { view.x = drag.vx + (mouse.x - drag.x); view.y = drag.vy + (mouse.y - drag.y); } });
+cv.addEventListener("mouseleave", () => { mouse = null; drag = null; cv.classList.remove("drag"); });
+cv.addEventListener("mousedown", e => { drag = {x: mouse.x, y: mouse.y, vx: view.x, vy: view.y}; cv.classList.add("drag"); if (follow) { follow = ""; $("follow").value = ""; } });
+window.addEventListener("mouseup", () => { drag = null; cv.classList.remove("drag"); });
+cv.addEventListener("wheel", e => { e.preventDefault(); const r = cv.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  const f = Math.exp(-e.deltaY * 0.0015), ns = Math.min(40, Math.max(0.05, view.s * f)), k = ns / view.s;
+  view.x = mx - (mx - view.x) * k; view.y = my - (my - view.y) * k; view.s = ns; }, {passive: false});
+cv.addEventListener("dblclick", () => fit());
+
+// ---------- controls
+const SPEEDS = [1, 2, 5, 10, 30, 60, 300, 1000, 3600, 10000, 1e9];
+SPEEDS.forEach(v => { const b = document.createElement("button"); b.textContent = v === 1 ? "1× real time" : v >= 1e9 ? "max" : v + "×"; b.dataset.v = v;
+  b.onclick = () => { speed = v; markSpeed(); ctl("speed=" + v); }; $("speeds").appendChild(b); });
+function markSpeed() { [...$("speeds").children].forEach(b => b.classList.toggle("on", +b.dataset.v === speed)); }
+function setPlaying(p) { playing = p; $("play").textContent = p ? "⏸ Pause" : "▶ Play"; $("play").classList.toggle("on", p); last = 0; }
+$("play").onclick = () => { if (LIVE) { ctl(playing ? "pause=1" : "resume=1"); setPlayingUi(!playing); } else setPlaying(!playing); };
+function refreshFollow() { const sel = $("follow"), cur = sel.value; sel.innerHTML = '<option value="">–</option>';
+  D.workers.forEach(w => { const o = document.createElement("option"); o.value = w.id; o.textContent = workerLabel(w); sel.appendChild(o); }); sel.value = cur; }
+const ROLE = {picker: "outbound walker (pick)", receiver: "inbound walker (store at shelf)", driver: "forklift driver", packer: "packer"};
+function workerLabel(w) { const h = w.shift ? ` · ${w.shift[0] < 12 ? "early" : "late"} shift ${w.shift[0]}–${w.shift[1]} h` : "";
+  return `${w.id} · ${ROLE[w.role] || w.role}${h}`; }
+$("follow").onchange = e => { follow = e.target.value; };
+$("slider").max = Math.ceil(D.horizon); $("slider").oninput = e => { T = +e.target.value; };
+$("go").onclick = () => { T = Math.min(D.horizon, +$("day").value * 86400 + +$("hour").value * 3600); };
+$("next").onclick = () => { const w = D.workers.find(x => x.id === follow) || D.workers[0]; const i = bs(w.tk.s, T) + 1;
+  if (i < w.tk.s.length) T = Math.max(0, w.tk.s[i] - 5); };
+window.addEventListener("keydown", e => { if (e.code === "Space" && e.target.tagName !== "INPUT" && e.target.tagName !== "SELECT") { e.preventDefault(); $("play").click(); } });
+const leg = $("leg");
+function buildLegend() { leg.innerHTML = "";
+Object.entries(D.kindColor).filter(([k]) => k !== "idle").forEach(([k, c]) => leg.insertAdjacentHTML("beforeend", `<span><span class="sw" style="background:${c}"></span>${k}</span>`));
+leg.insertAdjacentHTML("beforeend", `<span><span class="sw" style="background:#9aa0a6"></span>idle</span><span style="margin-left:14px">compartment fill:</span>`);
+["empty", "1–25 %", "25–50 %", "50–75 %", "75–100 %"].forEach((n, i) => leg.insertAdjacentHTML("beforeend", `<span><span class="sw sq" style="background:${BINS[i]}"></span>${n}</span>`)); }
+buildLegend();
+$("mode").textContent = LIVE ? "live simulation" : (CHUNK0 ? "recorded run" : "layout – no run started");
+if (!LIVE && !CHUNK0) document.querySelectorAll(".bar").forEach(b => { if (!b.contains($("mode"))) b.style.display = "none"; });
+let cursor = 0, sid = "", live = {vt: 0, speed: 60, paused: true, done: false, wall: 0}, polling = false;
+async function ctl(q) { if (LIVE) { try { await fetch(`${LIVE.base}/ctl?${q}`); } catch (e) {} } }
+async function poll() {
+  if (polling) return; polling = true;
+  try { const j = await (await fetch(`${LIVE.base}/poll?cursor=${cursor}&sid=${sid}`)).json();
+    if (j.wait) { $("mode").textContent = j.queue_done ? "queue finished" : "starting …"; polling = false; return; }
+    if (j.reset) { resetData(j.static); sid = j.sid; }
+    applyChunk(j.chunk); cursor = j.cursor; live = {vt: j.vt, speed: j.speed, paused: j.paused, done: j.done, wall: performance.now()};
+    speed = j.speed; markSpeed(); setPlayingUi(!j.paused && !j.done);
+    const q = `run ${j.job.n} of ${j.total}: ${j.job.name}`;
+    $("mode").textContent = j.error ? "ERROR: " + j.error : (j.done ? (j.queue_done ? `${q} – finished, queue finished` : `${q} – finished, saving …`) : q); } catch (e) {}
+  polling = false;
+}
+function setPlayingUi(p) { playing = p; $("play").textContent = p ? "⏸ Pause" : "▶ Play"; $("play").classList.toggle("on", p); }
+if (LIVE) { ["day", "hour", "go", "next"].forEach(i => { const e = $(i); (e.closest("label") || e).style.display = "none"; }); $("slider").disabled = true; setInterval(poll, 200); poll(); }
+else applyChunk(CHUNK0);
+
+function followCard() {                        // info of the followed worker, always visible (hovering a fast-moving worker is hard)
+  const el = $("fcard"), w = follow && D.workers.find(x => x.id === follow);
+  if (!w) { el.style.display = "none"; return; }
+  const tk = w.tk, i = bs(tk.s, T), busy = i >= 0 && (i >= tk.e.length || tk.e[i] > T);
+  el.innerHTML = "Following " + activity(w, T) + (busy ? `<br><span style="color:#777">task started ${fmtTime(tk.s[i]).replace("Day ", "day ")}</span>` : "");
+  el.style.display = "block";
+}
+// ---------- main loop
+T = Math.min(D.horizon, 8 * 3600); markSpeed(); window.addEventListener("resize", resize); new ResizeObserver(resize).observe(wrap); resize();
+function frame(now) {
+  if (LIVE) T = Math.min(D.horizon, live.paused || live.done ? live.vt : live.vt + (performance.now() - live.wall) / 1000 * live.speed);
+  else if (playing) { if (last) { T += Math.min(0.25, (now - last) / 1000) * speed; if (T >= D.horizon) { T = D.horizon; setPlaying(false); } } last = now; }
+  if (follow) { const i = D.workers.findIndex(w => w.id === follow); if (i >= 0 && wpos[i]) { view.x = VW / 2 - wpos[i][0] * view.s; view.y = VH / 2 - wpos[i][1] * view.s; } }
+  draw(); updateTip(); drawOrders(); followCard();
+  $("time").textContent = fmtTime(T); if (document.activeElement !== $("slider")) $("slider").value = T;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>
